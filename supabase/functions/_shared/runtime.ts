@@ -1,10 +1,11 @@
 // Deno-only wiring: Postgres (postgres.js) + secrets.
-// Secrets (supabase secrets set ...): ASSIGNMENT_KEY, SITE_URL.
+// Optional secrets: ASSIGNMENT_KEY (else derived from SUPABASE_SERVICE_ROLE_KEY),
+// SITE_URL (else the GitHub Pages URL).
 // SUPABASE_DB_URL is provided by the platform.
 
 import postgres from "npm:postgres@3.4.5";
 import type { Db } from "./db.ts";
-import { importKeys } from "./crypto.ts";
+import { b64urlEncode, importKeys } from "./crypto.ts";
 import { createApi } from "./handler.ts";
 
 function env(name: string): string {
@@ -24,13 +25,26 @@ function adapt(sql: any): Db {
 
 let cached: Promise<ReturnType<typeof createApi>> | null = null;
 
+/**
+ * ASSIGNMENT_KEY if set; otherwise derived from the platform's service-role
+ * key, so a deploy needs no manual secrets. (Rotating that key would make
+ * existing pairings unreadable, so set ASSIGNMENT_KEY before rotating.)
+ */
+async function assignmentKey(): Promise<string> {
+  const explicit = Deno.env.get("ASSIGNMENT_KEY");
+  if (explicit) return explicit;
+  const base = env("SUPABASE_SERVICE_ROLE_KEY");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`secret-santa/assignment-key/v1:${base}`));
+  return b64urlEncode(new Uint8Array(digest));
+}
+
 export function getApi() {
   cached ??= (async () => {
     const sql = postgres(env("SUPABASE_DB_URL"), { prepare: false, max: 3, idle_timeout: 20 });
     return createApi({
       db: adapt(sql),
-      keys: await importKeys(env("ASSIGNMENT_KEY")),
-      siteUrl: env("SITE_URL"),
+      keys: await importKeys(await assignmentKey()),
+      siteUrl: Deno.env.get("SITE_URL") ?? "https://jeetrix-ux.github.io/secret-santa",
     });
   })();
   return cached;

@@ -1,61 +1,86 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
-import { call, type ChatMsg, type MeResponse, type WishItem } from '../api'
-import {
-  daysUntil,
-  ErrorNote,
-  isNotFound,
-  Loading,
-  NotFound,
-  prettyDate,
-  safeHref,
-  Shell,
-  Stars,
-  useAction,
-  useLoad,
-  useToast,
-} from '../ui'
+import { Link, useNavigate } from 'react-router-dom'
+import { ApiErr, call, type ChatMsg, type InboxItem, type MeResponse, type WishItem } from '../api'
+import { rememberEvent } from '../session'
+import { CopyField, daysUntil, ErrorNote, Loading, prettyDate, safeHref, Shell, Stars, useAction, useLoad, useToast } from '../ui'
 
-type Tab = 'theirs' | 'ask' | 'mine' | 'santa'
+type Tab = 'inbox' | 'theirs' | 'ask' | 'mine' | 'santa'
 
-const seenKey = (token: string, which: string) => `santa-seen-${which}-${token.slice(0, 10)}`
-
-export default function Participant() {
-  const { token = '' } = useParams()
-  const { data, setData, error, loading, reload } = useLoad(() => call<MeResponse>('me', { token }), [token])
+export function ParticipantView({ code, session, onSignedOut }: { code: string; session: string; onSignedOut: () => void }) {
+  const { data, setData, error, loading, reload } = useLoad(() => call<MeResponse>('me', { session }), [session])
   const [tab, setTab] = useState<Tab | null>(null)
   const { toast, toastNode } = useToast()
-  useEffect(() => setTab(null), [token])
+  const nav = useNavigate()
 
-  // Refresh quietly while a chat is open.
   useEffect(() => {
-    if (tab !== 'ask' && tab !== 'santa') return
-    const t = setInterval(() => reload(true), 20000)
+    if (error instanceof ApiErr && error.status === 401) onSignedOut()
+  }, [error, onSignedOut])
+  useEffect(() => {
+    if (data) rememberEvent({ code, eventName: data.event.name, name: data.me.name })
+  }, [data, code])
+  // Quietly refresh every 20 s so new messages and inbox items show up.
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (document.visibilityState === 'visible') reload(true)
+    }, 20000)
     return () => clearInterval(t)
-  }, [tab, reload])
+  }, [reload])
 
   if (loading && !data) return <Shell><Loading /></Shell>
-  if (isNotFound(error)) return <Shell><NotFound /></Shell>
   if (!data) return <Shell><ErrorNote error={error} /></Shell>
 
   const ev = data.event
   const drawn = ev.status !== 'draft' && !!data.giftee
-  const current: Tab = tab ?? (drawn ? 'theirs' : 'mine')
+  const unread = data.inbox.filter((m) => !m.read).length
+  const current: Tab = tab ?? (unread > 0 ? 'inbox' : drawn ? 'theirs' : 'mine')
   const days = daysUntil(ev.exchangeDate)
-  const unreadSanta = (data.fromSanta ?? []).filter((m) => !m.mine).length > Number(localStorage.getItem(seenKey(token, 'santa')) ?? 0)
-  const unreadAsk = (data.toGiftee ?? []).filter((m) => !m.mine).length > Number(localStorage.getItem(seenKey(token, 'ask')) ?? 0)
+  const unreadKind = (k: string) => data.inbox.some((m) => !m.read && m.kind === k)
+
+  async function openItem(m: InboxItem) {
+    if (!m.read) {
+      setData((d) => (d ? { ...d, inbox: d.inbox.map((x) => (x.id === m.id ? { ...x, read: true } : x)) } : d))
+      call('inbox.read', { session, id: m.id }).catch(() => {})
+    }
+  }
+
+  async function markAll() {
+    setData((d) => (d ? { ...d, inbox: d.inbox.map((x) => ({ ...x, read: true })) } : d))
+    await call('inbox.read', { session, all: true }).catch(() => {})
+  }
+
+  const tabs: [Tab, string, boolean][] = drawn
+    ? [
+        ['inbox', unread ? `Inbox (${unread})` : 'Inbox', false],
+        ['theirs', `${data.giftee!.name}'s list`, unreadKind('wishlist')],
+        ['ask', `Ask ${data.giftee!.name}`, unreadKind('chat-giftee')],
+        ['mine', 'My wishlist', false],
+        ['santa', 'My Santa', unreadKind('chat-santa')],
+      ]
+    : [
+        ['inbox', unread ? `Inbox (${unread})` : 'Inbox', false],
+        ['mine', 'My wishlist', false],
+      ]
 
   return (
     <Shell>
       <section style={{ margin: '26px 0 6px' }}>
-        <p className="muted" style={{ margin: 0 }}>Hi {data.me.name}, welcome to</p>
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <p className="muted" style={{ margin: 0 }}>Hi {data.me.name}, welcome to</p>
+          <button
+            className="linkish muted small"
+            onClick={async () => {
+              await call('logout', { session }).catch(() => {})
+              onSignedOut()
+            }}
+          >
+            Not {data.me.name}? Sign out
+          </button>
+        </div>
         <h1>{ev.name}</h1>
         <ul className="facts">
-          <li>
-            <b>{prettyDate(ev.exchangeDate)}</b>
-            {days > 0 && <> · <span className="countdown">{days}</span> day{days > 1 ? 's' : ''} to go</>}
-            {days === 0 && <> · <b>today!</b></>}
-          </li>
+          <li><b>{prettyDate(ev.exchangeDate)}</b></li>
+          {days > 0 && <li><span className="countdown">{days}</span> day{days > 1 ? 's' : ''} to go</li>}
+          {days === 0 && <li><b>Today!</b></li>}
           {ev.budget && <li>Budget <b>{ev.budget}</b></li>}
           {ev.location && <li>At <b>{ev.location}</b></li>}
         </ul>
@@ -68,21 +93,21 @@ export default function Participant() {
         <div className="sheet" style={{ marginTop: 22 }}>
           <h2>Names haven't been drawn yet</h2>
           <p>
-            You'll get an email when they are, and your match shows up right here. Meanwhile, start your wishlist so your Santa
-            has ideas.
+            {data.joinedCount} of {data.groupSize} people have joined. When the organiser draws, your match shows up here and in
+            your inbox. Meanwhile, start your wishlist.
           </p>
         </div>
       )}
 
       {drawn && !data.reveal && (
         <GiftTag
-          token={token}
+          code={code}
           giftee={data.giftee!.name}
           bought={data.me.bought}
           onBought={async (v) => {
             setData({ ...data, me: { ...data.me, bought: v } })
             try {
-              await call('bought', { token, value: v })
+              await call('bought', { session, value: v })
               toast(v ? 'Marked as bought' : 'Marked as not bought yet')
             } catch (e) {
               setData({ ...data, me: { ...data.me, bought: !v } })
@@ -92,74 +117,96 @@ export default function Participant() {
         />
       )}
 
-      {drawn && (
-        <div className="tabs" role="tablist" aria-label="Sections">
-          {(
-            [
-              ['theirs', `${data.giftee!.name}'s list`],
-              ['ask', `Ask ${data.giftee!.name}`, unreadAsk],
-              ['mine', 'My wishlist'],
-              ['santa', 'My Santa', unreadSanta],
-            ] as [Tab, string, boolean?][]
-          ).map(([t, label, dot]) => (
-            <button key={t} role="tab" aria-selected={current === t} onClick={() => setTab(t)}>
-              {label}
-              {dot && current !== t && <span className="dot" aria-label="new" />}
-            </button>
-          ))}
-        </div>
-      )}
-
-      <div style={{ marginTop: drawn ? 0 : 22 }}>
-        {current === 'theirs' && drawn && (
-          <section className="sheet">
-            <h2>{data.giftee!.name}'s wishlist</h2>
-            <WishList items={data.giftee!.wishlist} empty={`${data.giftee!.name} hasn't added anything yet. Ask them a question, anonymously.`} />
-            {data.giftee!.wishlist.length === 0 && (
-              <button className="btn small paper" onClick={() => setTab('ask')}>Ask {data.giftee!.name}</button>
-            )}
-          </section>
-        )}
-        {current === 'ask' && drawn && (
-          <Chat
-            token={token}
-            to="giftee"
-            seen={seenKey(token, 'ask')}
-            title={`Ask ${data.giftee!.name}`}
-            intro={`${data.giftee!.name} sees these as from "your Secret Santa". They can reply without knowing it's you.`}
-            messages={data.toGiftee ?? []}
-            theirLabel={data.giftee!.name}
-            onSent={(thread) => setData({ ...data, toGiftee: thread })}
-          />
-        )}
-        {current === 'mine' && (
-          <MyWishlist token={token} items={data.myWishlist} drawn={drawn} onChange={(w) => setData({ ...data, myWishlist: w })} />
-        )}
-        {current === 'santa' && drawn && (
-          <Chat
-            token={token}
-            to="santa"
-            seen={seenKey(token, 'santa')}
-            title="Messages from your Santa"
-            intro="Whoever is buying for you can ask questions here. You don't know who they are, and they know it's you."
-            messages={data.fromSanta ?? []}
-            theirLabel="Your Santa"
-            onSent={(thread) => setData({ ...data, fromSanta: thread })}
-          />
-        )}
+      <div className={`tabs ${tabs.length > 2 ? 'five' : ''}`} role="tablist" aria-label="Sections">
+        {tabs.map(([t, label, dot]) => (
+          <button key={t} role="tab" aria-selected={current === t} onClick={() => setTab(t)}>
+            {label}
+            {dot && current !== t && <span className="dot" aria-label="new" />}
+          </button>
+        ))}
       </div>
 
-      <p className="muted small center" style={{ marginTop: 40 }}>
-        {data.boughtCount} of {data.groupSize} Santas have bought their gift. This page is private; don't share its link.
+      {current === 'inbox' && (
+        <section className="sheet">
+          <div className="sheet-head">
+            <h2>Inbox</h2>
+            {unread > 0 && <button className="btn small paper" onClick={markAll}>Mark all read</button>}
+          </div>
+          {data.inbox.length === 0 && <p className="empty">Nothing yet.</p>}
+          <ul className="inbox">
+            {data.inbox.map((m) => (
+              <li key={m.id} className={m.read ? 'read' : 'unread'}>
+                <details onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && openItem(m)}>
+                  <summary>
+                    <span className="inbox-title">{m.title}</span>
+                    <time dateTime={m.at}>{new Date(m.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</time>
+                  </summary>
+                  <div className="inbox-body">{m.body}</div>
+                  {m.tab && m.tab !== 'inbox' && (m.tab === 'reveal' ? !!data.reveal : m.tab === 'mine' || drawn) && (
+                    <button
+                      className="btn small"
+                      onClick={() => {
+                        if (m.tab === 'reveal') nav(`/reveal/${ev.id}`)
+                        else setTab(m.tab as Tab)
+                      }}
+                    >
+                      {m.tab === 'reveal' ? 'See the reveal' : m.tab === 'mine' ? 'Write my wishlist' : m.tab === 'santa' ? 'Read it' : m.tab === 'ask' ? 'Read it' : `See ${data.giftee?.name}'s list`}
+                    </button>
+                  )}
+                </details>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {current === 'theirs' && drawn && (
+        <section className="sheet">
+          <h2>{data.giftee!.name}'s wishlist</h2>
+          <WishList items={data.giftee!.wishlist} empty={`${data.giftee!.name} hasn't added anything yet. Ask them something, anonymously.`} />
+          {data.giftee!.wishlist.length === 0 && <button className="btn small paper" onClick={() => setTab('ask')}>Ask {data.giftee!.name}</button>}
+        </section>
+      )}
+      {current === 'ask' && drawn && (
+        <Chat
+          session={session}
+          to="giftee"
+          title={`Ask ${data.giftee!.name}`}
+          intro={`${data.giftee!.name} sees these as from "your Secret Santa" and can reply without knowing it's you.`}
+          messages={data.toGiftee ?? []}
+          theirLabel={data.giftee!.name}
+          onSent={(thread) => setData({ ...data, toGiftee: thread })}
+        />
+      )}
+      {current === 'mine' && <MyWishlist session={session} items={data.myWishlist} drawn={drawn} onChange={(w) => setData({ ...data, myWishlist: w })} />}
+      {current === 'santa' && drawn && (
+        <Chat
+          session={session}
+          to="santa"
+          title="Messages from your Santa"
+          intro="Whoever is buying for you can ask questions here. You don't know who they are; they know it's you."
+          messages={data.fromSanta ?? []}
+          theirLabel="Your Santa"
+          onSent={(thread) => setData({ ...data, fromSanta: thread })}
+        />
+      )}
+
+      <section className="sheet" style={{ marginTop: 28 }}>
+        <h3 style={{ marginBottom: 8 }}>Group link</h3>
+        <p className="muted small">Anyone in the group joins here. It's safe to share; everyone's page is behind their own PIN.</p>
+        <CopyField value={location.href} label="Group link" />
+      </section>
+
+      <p className="muted small center" style={{ marginTop: 30 }}>
+        {drawn ? `${data.boughtCount} of ${data.groupSize} Santas have bought their gift.` : ''}
       </p>
       {toastNode}
     </Shell>
   )
 }
 
-function GiftTag({ token, giftee, bought, onBought }: { token: string; giftee: string; bought: boolean; onBought: (v: boolean) => void }) {
-  const key = `santa-opened-${token.slice(0, 10)}`
-  const [open, setOpen] = useState(() => localStorage.getItem(key) === '1')
+function GiftTag({ code, giftee, bought, onBought }: { code: string; giftee: string; bought: boolean; onBought: (v: boolean) => void }) {
+  const key = `santa-opened-${code}`
+  const [open, setOpen] = useState(() => localStorage.getItem(key) === giftee)
   const [justOpened, setJustOpened] = useState(false)
   return (
     <div className="tag-wrap">
@@ -179,7 +226,7 @@ function GiftTag({ token, giftee, bought, onBought }: { token: string; giftee: s
           <button
             className="tag-fold"
             onClick={() => {
-              localStorage.setItem(key, '1')
+              localStorage.setItem(key, giftee)
               setOpen(true)
               setJustOpened(true)
             }}
@@ -219,17 +266,13 @@ function WishList({ items, empty, actions }: { items: WishItem[]; empty: string;
             <Stars n={it.priority} />
             <div>
               <div className="wish-title">
-                {href ? (
-                  <a href={href} target="_blank" rel="noopener noreferrer nofollow">{it.title}</a>
-                ) : (
-                  it.title
-                )}
-                {it.price && <span className="wish-price"> · {it.price}</span>}
+                {href ? <a href={href} target="_blank" rel="noopener noreferrer nofollow">{it.title}</a> : it.title}
+                {it.price && <span className="wish-price"> ({it.price})</span>}
               </div>
               {it.note && <div className="wish-meta">{it.note}</div>}
               {href && <div className="wish-meta">{new URL(href).hostname.replace(/^www\./, '')}</div>}
             </div>
-            <div className="wish-actions">{actions?.(it, i)}</div>
+            {actions && <div className="wish-actions">{actions(it, i)}</div>}
           </li>
         )
       })}
@@ -239,19 +282,14 @@ function WishList({ items, empty, actions }: { items: WishItem[]; empty: string;
 
 const blank = { id: '', title: '', url: '', note: '', price: '', priority: 2 }
 
-function MyWishlist({ token, items, drawn, onChange }: { token: string; items: WishItem[]; drawn: boolean; onChange: (w: WishItem[]) => void }) {
+function MyWishlist({ session, items, drawn, onChange }: { session: string; items: WishItem[]; drawn: boolean; onChange: (w: WishItem[]) => void }) {
   const [form, setForm] = useState(blank)
   const { busy, error, run } = useAction()
   const titleRef = useRef<HTMLInputElement>(null)
 
   async function save(e: React.FormEvent) {
     e.preventDefault()
-    const r = await run(() =>
-      call<{ wishlist: WishItem[] }>('wishlist.save', {
-        token,
-        item: { ...form, id: form.id || undefined },
-      }),
-    )
+    const r = await run(() => call<{ wishlist: WishItem[] }>('wishlist.save', { session, item: { ...form, id: form.id || undefined } }))
     if (r) {
       onChange(r.wishlist)
       setForm(blank)
@@ -261,14 +299,14 @@ function MyWishlist({ token, items, drawn, onChange }: { token: string; items: W
   async function move(i: number, d: -1 | 1) {
     const ids = items.map((x) => x.id)
     ;[ids[i], ids[i + d]] = [ids[i + d], ids[i]]
-    const r = await run(() => call<{ wishlist: WishItem[] }>('wishlist.reorder', { token, ids }))
+    const r = await run(() => call<{ wishlist: WishItem[] }>('wishlist.reorder', { session, ids }))
     if (r) onChange(r.wishlist)
   }
 
   return (
     <section className="sheet">
       <h2>My wishlist</h2>
-      <p className="muted small">{drawn ? 'Your Santa sees this list, and gets a nudge when you change it.' : 'Your Santa will see this once names are drawn.'}</p>
+      <p className="muted small">{drawn ? 'Your Santa sees this list and gets a nudge when you change it.' : 'Your Santa will see this once names are drawn.'}</p>
       <WishList
         items={items}
         empty="Nothing yet. Add a few ideas, even rough ones."
@@ -291,7 +329,7 @@ function MyWishlist({ token, items, drawn, onChange }: { token: string; items: W
               aria-label={`Delete ${it.title}`}
               disabled={busy}
               onClick={async () => {
-                const r = await run(() => call<{ wishlist: WishItem[] }>('wishlist.delete', { token, id: it.id }))
+                const r = await run(() => call<{ wishlist: WishItem[] }>('wishlist.delete', { session, id: it.id }))
                 if (r) onChange(r.wishlist)
               }}
             >
@@ -325,13 +363,13 @@ function MyWishlist({ token, items, drawn, onChange }: { token: string; items: W
         <fieldset style={{ border: 0, padding: 0, margin: '0 0 16px' }}>
           <legend style={{ fontWeight: 700, fontSize: '0.92rem', marginBottom: 5 }}>How much do you want it?</legend>
           <div className="prio">
-            {[
+            {([
               [1, 'Really want'],
               [2, 'Would like'],
               [3, 'Nice to have'],
-            ].map(([v, label]) => (
+            ] as [number, string][]).map(([v, label]) => (
               <label key={v}>
-                <input type="radio" name="prio" checked={form.priority === v} onChange={() => setForm({ ...form, priority: v as number })} />
+                <input type="radio" name="prio" checked={form.priority === v} onChange={() => setForm({ ...form, priority: v })} />
                 <span>{label}</span>
               </label>
             ))}
@@ -347,9 +385,8 @@ function MyWishlist({ token, items, drawn, onChange }: { token: string; items: W
 }
 
 function Chat(props: {
-  token: string
+  session: string
   to: 'giftee' | 'santa'
-  seen: string
   title: string
   intro: string
   messages: ChatMsg[]
@@ -359,17 +396,15 @@ function Chat(props: {
   const [body, setBody] = useState('')
   const { busy, error, run } = useAction()
   const listRef = useRef<HTMLDivElement>(null)
-  const theirs = props.messages.filter((m) => !m.mine).length
 
   useEffect(() => {
-    localStorage.setItem(props.seen, String(theirs))
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight })
-  }, [props.seen, theirs, props.messages.length])
+  }, [props.messages.length])
 
   async function send(e?: React.FormEvent) {
     e?.preventDefault()
     if (!body.trim()) return
-    const r = await run(() => call<{ thread: ChatMsg[] }>('chat.send', { token: props.token, to: props.to, body }))
+    const r = await run(() => call<{ thread: ChatMsg[] }>('chat.send', { session: props.session, to: props.to, body }))
     if (r) {
       props.onSent(r.thread)
       setBody('')

@@ -60,36 +60,60 @@ export interface ChatMsg {
   at: string
 }
 
+export interface InboxItem {
+  id: string
+  kind: string
+  title: string
+  body: string
+  tab: 'inbox' | 'theirs' | 'ask' | 'mine' | 'santa' | 'reveal' | null
+  read: boolean
+  at: string
+}
+
 export interface MeResponse {
   event: EventPublic
+  joinCode: string
   me: { name: string; bought: boolean; isOrganizer: boolean }
   myWishlist: WishItem[]
   groupSize: number
+  joinedCount: number
   boughtCount: number
   giftee?: { name: string; wishlist: WishItem[] }
   toGiftee?: ChatMsg[]
   fromSanta?: ChatMsg[]
   reveal?: { mySanta: string | null; chain: { santa: string; giftee: string }[] }
+  inbox: InboxItem[]
+}
+
+export interface JoinPerson {
+  id: string
+  name: string
+  joined: boolean
+  isOrganizer: boolean
+}
+
+export interface JoinResponse {
+  event: EventPublic
+  people: JoinPerson[]
 }
 
 export interface AdminParticipant {
   id: string
   name: string
-  email: string
   isOrganizer: boolean
+  joined: boolean
+  lastSeenAt: string | null
   bought: boolean
-  emailStatus: 'pending' | 'sent' | 'failed'
-  emailError: string | null
-  lastEmailedAt: string | null
   wishlistCount: number
 }
 
 export interface AdminResponse {
   event: EventPublic
+  joinUrl: string
+  joinCode: string
   participants: AdminParticipant[]
+  joinedCount: number
   boughtCount: number
-  myPageUrl: string | null
-  revealUrl: string
 }
 
 export interface RevealResponse {

@@ -1,10 +1,9 @@
-// Deno-only wiring: Postgres (postgres.js), Gmail SMTP (nodemailer), secrets.
-// Secrets (supabase secrets set ...): ASSIGNMENT_KEY, CREATE_PASSCODE, SITE_URL,
-// GMAIL_USER, GMAIL_APP_PASSWORD, CRON_SECRET. SUPABASE_DB_URL is provided.
+// Deno-only wiring: Postgres (postgres.js) + secrets.
+// Secrets (supabase secrets set ...): ASSIGNMENT_KEY, SITE_URL.
+// SUPABASE_DB_URL is provided by the platform.
 
 import postgres from "npm:postgres@3.4.5";
-import nodemailer from "npm:nodemailer@6.9.16";
-import type { Db, Mailer } from "./db.ts";
+import type { Db } from "./db.ts";
 import { importKeys } from "./crypto.ts";
 import { createApi } from "./handler.ts";
 
@@ -28,26 +27,10 @@ let cached: Promise<ReturnType<typeof createApi>> | null = null;
 export function getApi() {
   cached ??= (async () => {
     const sql = postgres(env("SUPABASE_DB_URL"), { prepare: false, max: 3, idle_timeout: 20 });
-    const user = env("GMAIL_USER");
-    const transport = nodemailer.createTransport({
-      host: "smtp.gmail.com",
-      port: 465,
-      secure: true,
-      auth: { user, pass: env("GMAIL_APP_PASSWORD").replace(/\s+/g, "") },
-    });
-    const mailer: Mailer = {
-      async send(m) {
-        await transport.sendMail({ from: { name: "Secret Santa 🎅", address: user }, ...m });
-      },
-    };
     return createApi({
       db: adapt(sql),
-      mailer,
       keys: await importKeys(env("ASSIGNMENT_KEY")),
       siteUrl: env("SITE_URL"),
-      createPasscode: env("CREATE_PASSCODE"),
-      // deno-lint-ignore no-explicit-any
-      defer: (work) => (globalThis as any).EdgeRuntime?.waitUntil?.(work) ?? work,
     });
   })();
   return cached;

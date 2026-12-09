@@ -1,16 +1,19 @@
 // All Secret Santa API logic, independent of the runtime. index.ts wires it to
-// Deno + postgres.js + Gmail; tests wire it to PGlite + a capture mailer.
+// Deno + postgres.js; tests and the site's local mode wire it to PGlite.
+//
+// Identity: one group join link per event. Each person taps their name and
+// sets a PIN; that gives a session token kept on their device.
 //
 // Secrecy rules enforced here:
-//  * no response ever contains who gives to whom, except the reveal (after the
-//    reveal time) and a participant's own giftee;
-//  * chat responses never contain participant ids, only "mine" / "theirs";
-//  * tokens are only looked up by hash.
+//  * no response contains who gives to whom, except a participant's own giftee
+//    and the reveal (after the reveal time);
+//  * chat responses never contain participant ids, only "mine" / theirs;
+//  * pairings and inbox text are encrypted at rest; tokens are stored hashed.
 
-import type { Db, Mailer } from "./db.ts";
+import type { Db } from "./db.ts";
 import { cycleOrder, drawCycle, type Pairs, spliceIn, spliceOut } from "./draw.ts";
-import { type Keys, open, randomToken, seal, sha256Hex, threadId } from "./crypto.ts";
-import * as T from "./templates.ts";
+import { hashPin, type Keys, open, randomCode, randomToken, seal, sha256Hex, threadId, verifyPin } from "./crypto.ts";
+import * as N from "./notices.ts";
 
 export class ApiError extends Error {
   status: number;
@@ -22,13 +25,9 @@ export class ApiError extends Error {
 
 export interface Deps {
   db: Db;
-  mailer: Mailer;
   keys: Keys;
   siteUrl: string; // e.g. https://jeetrix-ux.github.io/secret-santa
-  createPasscode: string;
   now?: () => Date;
-  /** Run work after the response (EdgeRuntime.waitUntil). Defaults to awaiting it. */
-  defer?: (work: Promise<unknown>) => void | Promise<unknown>;
 }
 
 type Body = Record<string, unknown>;
@@ -43,40 +42,36 @@ interface EventRow {
   message: string | null;
   reminder_days: number;
   status: "draft" | "drawn" | "revealed";
-  reminder_sent_at: unknown;
-  admin_token_enc: string;
+  join_code: string;
 }
 
 interface PRow {
   id: string;
   event_id: string;
   name: string;
-  email: string;
   is_organizer: boolean;
-  token_enc: string;
+  pin_hash: string | null;
+  failed_pins: number;
+  locked_ms: number | null;
+  last_seen_ms: number | null;
   bought: boolean;
-  email_status: string;
-  email_error: string | null;
-  last_emailed_ms: number | null;
-  wishlist_pinged_ms: number | null;
 }
 
 const EVENT_COLS = `id, name, exchange_date::text as exchange_date,
   (extract(epoch from reveal_at) * 1000)::float8 as reveal_ms, budget, location, message,
-  reminder_days, status, reminder_sent_at, admin_token_enc`;
-const P_COLS = `id, event_id, name, email, is_organizer, token_enc, bought, email_status, email_error,
-  (extract(epoch from last_emailed_at) * 1000)::float8 as last_emailed_ms,
-  (extract(epoch from wishlist_pinged_at) * 1000)::float8 as wishlist_pinged_ms`;
+  reminder_days, status, join_code`;
+const P_COLS = `id, event_id, name, is_organizer, pin_hash, failed_pins, bought,
+  (extract(epoch from locked_until) * 1000)::float8 as locked_ms,
+  (extract(epoch from last_seen_at) * 1000)::float8 as last_seen_ms`;
 
-const EMAIL_RE = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]{2,}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const PIN_RE = /^\d{4,8}$/;
 const IST_MS = 5.5 * 3600 * 1000;
-const CHAT_NOTIFY_MS = 10 * 60 * 1000;
-const WISHLIST_PING_MS = 12 * 3600 * 1000;
-const LOST_THROTTLE_MS = 2 * 60 * 1000;
 const MAX_PARTICIPANTS = 100;
 const MAX_WISHLIST = 30;
+const MAX_PIN_FAILS = 5;
+const LOCK_MS = 15 * 60 * 1000;
 
 // ---------- validation helpers ----------
 
@@ -86,14 +81,8 @@ function str(v: unknown, field: string, max: number, required = true): string | 
     return null;
   }
   if (typeof v !== "string") throw new ApiError(400, `${field} must be text`);
-  const s = v.trim();
+  const s = v.trim().replace(/\s+/g, " ");
   if (s.length > max) throw new ApiError(400, `${field} is too long (max ${max})`);
-  return s;
-}
-
-function email(v: unknown, field = "email"): string {
-  const s = str(v, field, 254)!.toLowerCase();
-  if (!EMAIL_RE.test(s)) throw new ApiError(400, `"${s}" doesn't look like an email`);
   return s;
 }
 
@@ -102,8 +91,13 @@ function uuid(v: unknown, field: string): string {
   return v.toLowerCase();
 }
 
-function token(v: unknown): string {
-  if (typeof v !== "string" || !/^[A-Za-z0-9_-]{20,100}$/.test(v)) throw new ApiError(404, "link not found");
+function token(v: unknown, what = "link"): string {
+  if (typeof v !== "string" || !/^[A-Za-z0-9_-]{10,100}$/.test(v)) throw new ApiError(404, `${what} not found`);
+  return v;
+}
+
+function pin(v: unknown): string {
+  if (typeof v !== "string" || !PIN_RE.test(v)) throw new ApiError(400, "PIN must be 4 to 8 digits");
   return v;
 }
 
@@ -147,19 +141,30 @@ function reminderDays(v: unknown): number {
   return n;
 }
 
+function eventFields(e: Body) {
+  const date = exchangeDate(e.exchangeDate);
+  return {
+    name: str(e.name, "event name", 80)!,
+    date,
+    revealAt: parseRevealAt(e.revealAt, date),
+    budget: str(e.budget, "budget", 40, false),
+    location: str(e.location, "location", 120, false),
+    message: str(e.message, "message", 1000, false),
+    remind: reminderDays(e.reminderDays),
+  };
+}
+
 // ---------- the API ----------
 
 export function createApi(deps: Deps) {
-  const { db, mailer, keys, siteUrl, createPasscode } = deps;
+  const { db, keys, siteUrl } = deps;
   const now = deps.now ?? (() => new Date());
-  const defer = deps.defer ?? ((w: Promise<unknown>) => w);
   const stamp = () => now().toISOString();
   const base = siteUrl.replace(/\/+$/, "");
-  const participantUrl = (t: string) => `${base}/#/p/${t}`;
+  const joinUrl = (code: string) => `${base}/#/join/${code}`;
   const adminUrl = (t: string) => `${base}/#/admin/${t}`;
-  const revealUrl = (id: string) => `${base}/#/reveal/${id}`;
 
-  const info = (ev: EventRow): T.EventInfo => ({
+  const info = (ev: EventRow): N.EventInfo => ({
     name: ev.name,
     exchangeDate: ev.exchange_date,
     budget: ev.budget,
@@ -168,13 +173,6 @@ export function createApi(deps: Deps) {
   });
   const revealed = (ev: EventRow) =>
     ev.status === "revealed" || (ev.status === "drawn" && now().getTime() >= ev.reveal_ms);
-
-  const pToken = (p: PRow) => open(keys, p.token_enc, `token:${p.id}`);
-
-  async function newTokenFor(id: string) {
-    const t = randomToken();
-    return { token: t, hash: await sha256Hex(t), enc: await seal(keys, t, `token:${id}`) };
-  }
 
   async function loadPairs(q: Db, eventId: string): Promise<Pairs> {
     const rows = await q.query<{ giver_id: string; giftee_enc: string }>(
@@ -198,9 +196,10 @@ export function createApi(deps: Deps) {
   }
 
   async function participants(q: Db, eventId: string): Promise<PRow[]> {
-    return await q.query<PRow>(`select ${P_COLS} from participants where event_id = $1 order by is_organizer desc, created_at, name`, [
-      eventId,
-    ]);
+    return await q.query<PRow>(
+      `select ${P_COLS} from participants where event_id = $1 order by is_organizer desc, created_at, name`,
+      [eventId],
+    );
   }
 
   async function getEvent(q: Db, id: string, lock = false): Promise<EventRow> {
@@ -209,52 +208,81 @@ export function createApi(deps: Deps) {
     return ev;
   }
 
-  /** Send and record the outcome on the participant row. Never throws. */
-  async function mailParticipant(p: PRow, mail: Omit<import("./db.ts").Mail, "to">, to = p.email): Promise<boolean> {
-    try {
-      await mailer.send({ ...mail, to });
-      await db.query(
-        `update participants set email_status = 'sent', email_error = null, last_emailed_at = $2::timestamptz where id = $1`,
-        [p.id, stamp()],
-      );
-      return true;
-    } catch (e) {
-      await db.query(`update participants set email_status = 'failed', email_error = $2 where id = $1`, [
-        p.id,
-        String((e as Error)?.message ?? e).slice(0, 300),
-      ]);
-      return false;
-    }
+  async function notify(q: Db, participantId: string, n: N.Notice) {
+    await q.query(
+      `insert into inbox (participant_id, kind, title_enc, body_enc, tab, created_at) values ($1, $2, $3, $4, $5, $6::timestamptz)`,
+      [
+        participantId,
+        n.kind,
+        await seal(keys, n.title, `inbox:${participantId}`),
+        await seal(keys, n.body, `inbox:${participantId}`),
+        n.tab,
+        stamp(),
+      ],
+    );
   }
 
-  async function mailQuiet(to: string, mail: Omit<import("./db.ts").Mail, "to">) {
-    try {
-      await mailer.send({ ...mail, to });
-    } catch (e) {
-      console.error("mail failed", to.replace(/^(.).*@/, "$1***@"), (e as Error)?.message);
-    }
+  /** Notify unless an unread item of the same kind is already waiting. */
+  async function notifyOnce(q: Db, participantId: string, n: N.Notice, anyRead = false) {
+    const [{ c }] = await q.query<{ c: number }>(
+      `select count(*)::int as c from inbox where participant_id = $1 and kind = $2 ${anyRead ? "" : "and read_at is null"}`,
+      [participantId, n.kind],
+    );
+    if (Number(c) === 0) await notify(q, participantId, n);
   }
 
-  async function sendMatch(ev: EventRow, p: PRow, pairs: Pairs, byId: Map<string, PRow>, changed = false) {
-    const giftee = byId.get(pairs.get(p.id)!)!;
-    const url = participantUrl(await pToken(p));
-    const mail = changed
-      ? T.assignmentChanged(info(ev), p.name, giftee.name, url)
-      : T.assignment(info(ev), p.name, giftee.name, url);
-    return await mailParticipant(p, mail);
+  async function inbox(participantId: string) {
+    const rows = await db.query<{ id: string; kind: string; title_enc: string; body_enc: string; tab: string | null; read: boolean; at: number }>(
+      `select id, kind, title_enc, body_enc, tab, read_at is not null as read, (extract(epoch from created_at) * 1000)::float8 as at
+       from inbox where participant_id = $1 order by created_at desc, seq desc limit 60`,
+      [participantId],
+    );
+    const out = [];
+    for (const r of rows) {
+      out.push({
+        id: r.id,
+        kind: r.kind,
+        title: await open(keys, r.title_enc, `inbox:${participantId}`),
+        body: await open(keys, r.body_enc, `inbox:${participantId}`),
+        tab: r.tab,
+        read: r.read,
+        at: new Date(r.at).toISOString(),
+      });
+    }
+    return out;
+  }
+
+  async function newSession(q: Db, participantId: string): Promise<string> {
+    const t = randomToken();
+    await q.query(`insert into sessions (token_hash, participant_id) values ($1, $2)`, [await sha256Hex(t), participantId]);
+    await q.query(`update participants set last_seen_at = $2::timestamptz where id = $1`, [participantId, stamp()]);
+    return t;
   }
 
   async function adminEvent(body: Body): Promise<EventRow> {
-    const hash = await sha256Hex(token(body.adminToken));
+    const hash = await sha256Hex(token(body.adminToken, "organiser link"));
     const [row] = await db.query<{ id: string }>(`select id from events where admin_token_hash = $1`, [hash]);
-    if (!row) throw new ApiError(404, "link not found");
+    if (!row) throw new ApiError(404, "organiser link not found");
+    return await getEvent(db, row.id);
+  }
+
+  async function joinEvent(code: unknown): Promise<EventRow> {
+    const c = token(code, "group link");
+    const [row] = await db.query<{ id: string }>(`select id from events where join_code = $1`, [c]);
+    if (!row) throw new ApiError(404, "group link not found");
     return await getEvent(db, row.id);
   }
 
   async function me(body: Body): Promise<{ p: PRow; ev: EventRow }> {
-    const hash = await sha256Hex(token(body.token));
-    const [p] = await db.query<PRow>(`select ${P_COLS} from participants where token_hash = $1`, [hash]);
-    if (!p) throw new ApiError(404, "link not found");
+    const hash = await sha256Hex(token(body.session, "session"));
+    const [p] = await db.query<PRow>(
+      `select ${P_COLS} from participants where id = (select participant_id from sessions where token_hash = $1)`,
+      [hash],
+    );
+    if (!p) throw new ApiError(401, "you've been signed out");
+    if (!p.last_seen_ms || now().getTime() - p.last_seen_ms > 60_000) {
+      await db.query(`update participants set last_seen_at = $2::timestamptz where id = $1`, [p.id, stamp()]);
+    }
     return { p, ev: await getEvent(db, p.event_id) };
   }
 
@@ -274,14 +302,7 @@ export function createApi(deps: Deps) {
   }
 
   async function wishlist(q: Db, participantId: string) {
-    const rows = await q.query<{
-      id: string;
-      title: string;
-      url: string | null;
-      note: string | null;
-      price: string | null;
-      priority: number;
-    }>(
+    const rows = await q.query<{ id: string; title: string; url: string | null; note: string | null; price: string | null; priority: number }>(
       `select id, title, url, note, price, priority from wishlist_items where participant_id = $1 order by position, created_at`,
       [participantId],
     );
@@ -309,76 +330,124 @@ export function createApi(deps: Deps) {
     }));
   }
 
-  async function pingSantaAboutWishlist(ev: EventRow, p: PRow) {
-    if (ev.status !== "drawn" || revealed(ev)) return;
-    if (p.wishlist_pinged_ms && now().getTime() - p.wishlist_pinged_ms < WISHLIST_PING_MS) return;
-    await db.query(`update participants set wishlist_pinged_at = $2::timestamptz where id = $1`, [p.id, stamp()]);
-    const pairs = await loadPairs(db, ev.id);
-    const santaId = santaOf(pairs, p.id);
-    if (!santaId) return;
-    const [santa] = await db.query<PRow>(`select ${P_COLS} from participants where id = $1`, [santaId]);
-    if (!santa) return;
-    await defer(mailQuiet(santa.email, T.wishlistUpdated(info(ev), santa.name, p.name, participantUrl(await pToken(santa)))));
+  function cleanNames(raw: unknown): string[] {
+    if (!Array.isArray(raw)) throw new ApiError(400, "names missing");
+    return raw.map((n) => (typeof n === "string" ? n.trim().replace(/\s+/g, " ") : "")).filter(Boolean);
+  }
+
+  function assertUnique(names: string[]) {
+    const seen = new Set<string>();
+    for (const n of names) {
+      if (n.length > 40) throw new ApiError(400, `"${n.slice(0, 20)}…" is too long (max 40)`);
+      const k = n.toLowerCase();
+      if (seen.has(k)) throw new ApiError(400, `${n} is listed twice. Add a surname or initial to tell them apart.`);
+      seen.add(k);
+    }
   }
 
   // ----- handlers -----
 
   const actions: Record<string, (b: Body) => Promise<unknown>> = {
     async create(b) {
-      if (typeof b.passcode !== "string" || b.passcode !== createPasscode) {
-        throw new ApiError(403, "wrong passcode");
-      }
-      const ev = (b.event ?? {}) as Body;
-      const name = str(ev.name, "event name", 80)!;
-      const date = exchangeDate(ev.exchangeDate);
-      const revealAt = parseRevealAt(ev.revealAt, date);
-      const budget = str(ev.budget, "budget", 40, false);
-      const location = str(ev.location, "location", 120, false);
-      const message = str(ev.message, "message", 1000, false);
-      const remind = reminderDays(ev.reminderDays);
-
+      const e = eventFields((b.event ?? {}) as Body);
       const org = (b.organizer ?? {}) as Body;
-      const people: { name: string; email: string; organizer: boolean }[] = [
-        { name: str(org.name, "your name", 40)!, email: email(org.email, "your email"), organizer: true },
-      ];
-      if (!Array.isArray(b.participants)) throw new ApiError(400, "participants missing");
-      for (const raw of b.participants as Body[]) {
-        const n = typeof raw?.name === "string" ? raw.name.trim() : "";
-        const e = typeof raw?.email === "string" ? raw.email.trim() : "";
-        if (!n && !e) continue; // blank row
-        if (!n) throw new ApiError(400, `name missing for ${e}`);
-        if (!e) throw new ApiError(400, `email missing for ${n}`);
-        people.push({ name: str(n, "name", 40)!, email: email(e), organizer: false });
-      }
-      const seen = new Set<string>();
-      for (const x of people) {
-        if (seen.has(x.email)) throw new ApiError(400, `${x.email} is listed twice`);
-        seen.add(x.email);
-      }
-      if (people.length < 3) throw new ApiError(400, "you need at least 3 people (you included)");
-      if (people.length > MAX_PARTICIPANTS) throw new ApiError(400, `max ${MAX_PARTICIPANTS} people`);
+      const orgName = str(org.name, "your name", 40)!;
+      const orgPin = pin(org.pin);
+      const others = cleanNames(b.participants);
+      const names = [orgName, ...others];
+      assertUnique(names);
+      if (names.length < 3) throw new ApiError(400, "you need at least 3 people (you included)");
+      if (names.length > MAX_PARTICIPANTS) throw new ApiError(400, `max ${MAX_PARTICIPANTS} people`);
 
       const adminToken = randomToken();
+      const joinCode = randomCode();
       const eventId = crypto.randomUUID();
-      await db.tx(async (t) => {
+      const session = await db.tx(async (t) => {
         await t.query(
-          `insert into events (id, name, exchange_date, reveal_at, budget, location, message, reminder_days, admin_token_hash, admin_token_enc)
+          `insert into events (id, name, exchange_date, reveal_at, budget, location, message, reminder_days, admin_token_hash, join_code)
            values ($1, $2, $3::date, $4::timestamptz, $5, $6, $7, $8, $9, $10)`,
-          [eventId, name, date, revealAt, budget, location, message, remind, await sha256Hex(adminToken), await seal(keys, adminToken, `admin:${eventId}`)],
+          [eventId, e.name, e.date, e.revealAt, e.budget, e.location, e.message, e.remind, await sha256Hex(adminToken), joinCode],
         );
-        for (const x of people) {
+        let orgId = "";
+        for (const [i, n] of names.entries()) {
           const id = crypto.randomUUID();
-          const tk = await newTokenFor(id);
+          if (i === 0) orgId = id;
           await t.query(
-            `insert into participants (id, event_id, name, email, is_organizer, token_hash, token_enc) values ($1, $2, $3, $4, $5, $6, $7)`,
-            [id, eventId, x.name, x.email, x.organizer, tk.hash, tk.enc],
+            `insert into participants (id, event_id, name, is_organizer, pin_hash, claimed_at, created_at)
+             values ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz)`,
+            [id, eventId, n, i === 0, i === 0 ? await hashPin(orgPin) : null, i === 0 ? stamp() : null, new Date(now().getTime() + i).toISOString()],
           );
         }
+        const ev = await getEvent(t, eventId);
+        await notify(t, orgId, N.welcome(info(ev)));
+        await notify(t, orgId, N.organizerLinks(adminUrl(adminToken), joinUrl(joinCode)));
+        return await newSession(t, orgId);
       });
-      const evRow = await getEvent(db, eventId);
-      await mailQuiet(people[0].email, T.adminWelcome(info(evRow), people[0].name, adminUrl(adminToken)));
-      return { eventId, adminToken };
+      return { eventId, adminToken, joinCode, session };
     },
+
+    // ----- joining -----
+
+    async "join.get"(b) {
+      const ev = await joinEvent(b.code);
+      const ps = await participants(db, ev.id);
+      return {
+        event: publicEvent(ev),
+        people: ps.map((p) => ({ id: p.id, name: p.name, joined: p.pin_hash !== null, isOrganizer: p.is_organizer })),
+      };
+    },
+
+    async "join.claim"(b) {
+      const ev = await joinEvent(b.code);
+      const pid = uuid(b.participantId, "person");
+      const thePin = pin(b.pin);
+      const hash = await hashPin(thePin);
+      return await db.tx(async (t) => {
+        const r = await t.query<{ id: string }>(
+          `update participants set pin_hash = $3, claimed_at = $4::timestamptz, failed_pins = 0, locked_until = null
+           where id = $1 and event_id = $2 and pin_hash is null returning id`,
+          [pid, ev.id, hash, stamp()],
+        );
+        if (!r.length) throw new ApiError(409, "someone already joined as that name. If that wasn't you, ask the organiser to reset it.");
+        await notifyOnce(t, pid, N.welcome(info(ev)), true);
+        return { session: await newSession(t, pid) };
+      });
+    },
+
+    async "join.login"(b) {
+      const ev = await joinEvent(b.code);
+      const pid = uuid(b.participantId, "person");
+      const thePin = typeof b.pin === "string" ? b.pin : "";
+      const [p] = await db.query<PRow>(`select ${P_COLS} from participants where id = $1 and event_id = $2`, [pid, ev.id]);
+      if (!p) throw new ApiError(404, "person not found");
+      if (!p.pin_hash) throw new ApiError(409, "that name hasn't joined yet");
+      const nowMs = now().getTime();
+      if (p.locked_ms && p.locked_ms > nowMs) {
+        const mins = Math.ceil((p.locked_ms - nowMs) / 60000);
+        throw new ApiError(429, `Too many wrong PINs. Try again in ${mins} minute${mins > 1 ? "s" : ""}, or ask the organiser to reset it.`);
+      }
+      if (!PIN_RE.test(thePin) || !(await verifyPin(thePin, p.pin_hash))) {
+        const fails = p.failed_pins + 1;
+        if (fails >= MAX_PIN_FAILS) {
+          await db.query(`update participants set failed_pins = 0, locked_until = $2::timestamptz where id = $1`, [
+            p.id,
+            new Date(nowMs + LOCK_MS).toISOString(),
+          ]);
+          throw new ApiError(429, "Too many wrong PINs. Try again in 15 minutes, or ask the organiser to reset it.");
+        }
+        await db.query(`update participants set failed_pins = $2 where id = $1`, [p.id, fails]);
+        throw new ApiError(403, `Wrong PIN. ${MAX_PIN_FAILS - fails} tr${MAX_PIN_FAILS - fails === 1 ? "y" : "ies"} left.`);
+      }
+      await db.query(`update participants set failed_pins = 0, locked_until = null where id = $1`, [p.id]);
+      return { session: await newSession(db, p.id) };
+    },
+
+    async logout(b) {
+      await db.query(`delete from sessions where token_hash = $1`, [await sha256Hex(token(b.session, "session"))]);
+      return { ok: true };
+    },
+
+    // ----- organiser -----
 
     async "admin.get"(b) {
       const ev = await adminEvent(b);
@@ -389,157 +458,113 @@ export function createApi(deps: Deps) {
         [ev.id],
       );
       const wl = new Map(counts.map((c) => [c.participant_id, Number(c.n)]));
-      const organizer = ps.find((p) => p.is_organizer);
       return {
         event: publicEvent(ev),
+        joinUrl: joinUrl(ev.join_code),
+        joinCode: ev.join_code,
         participants: ps.map((p) => ({
           id: p.id,
           name: p.name,
-          email: p.email,
           isOrganizer: p.is_organizer,
+          joined: p.pin_hash !== null,
+          lastSeenAt: p.last_seen_ms ? new Date(p.last_seen_ms).toISOString() : null,
           bought: p.bought,
-          emailStatus: p.email_status,
-          emailError: p.email_error,
-          lastEmailedAt: p.last_emailed_ms ? new Date(p.last_emailed_ms).toISOString() : null,
           wishlistCount: wl.get(p.id) ?? 0,
         })),
+        joinedCount: ps.filter((p) => p.pin_hash !== null).length,
         boughtCount: ps.filter((p) => p.bought).length,
-        myPageUrl: organizer ? participantUrl(await pToken(organizer)) : null,
-        revealUrl: revealUrl(ev.id),
       };
     },
 
     async "admin.update"(b) {
       const ev = await adminEvent(b);
-      const e = (b.event ?? {}) as Body;
-      const name = str(e.name, "event name", 80)!;
-      const date = exchangeDate(e.exchangeDate);
-      const revealAt = parseRevealAt(e.revealAt, date);
+      const e = eventFields((b.event ?? {}) as Body);
       await db.query(
         `update events set name = $2, exchange_date = $3::date, reveal_at = $4::timestamptz, budget = $5, location = $6,
-           message = $7, reminder_days = $8,
-           reminder_sent_at = case when exchange_date = $3::date and reminder_days = $8 then reminder_sent_at else null end
-         where id = $1`,
-        [ev.id, name, date, revealAt, str(e.budget, "budget", 40, false), str(e.location, "location", 120, false), str(e.message, "message", 1000, false), reminderDays(e.reminderDays)],
+           message = $7, reminder_days = $8 where id = $1`,
+        [ev.id, e.name, e.date, e.revealAt, e.budget, e.location, e.message, e.remind],
       );
       return { ok: true };
     },
 
-    async "admin.invite"(b) {
-      const ev = await adminEvent(b);
-      if (ev.status !== "draft") throw new ApiError(409, "the draw already happened; use resend instead");
-      const only = b.participantId ? uuid(b.participantId, "participant") : null;
-      const ps = (await participants(db, ev.id)).filter((p) => (only ? p.id === only : p.last_emailed_ms === null));
-      let sent = 0;
-      for (const p of ps) if (await mailParticipant(p, T.invite(info(ev), p.name, participantUrl(await pToken(p))))) sent++;
-      return { sent, failed: ps.length - sent };
-    },
-
     async "admin.draw"(b) {
       const ev0 = await adminEvent(b);
-      const { ev, pairs, ps } = await db.tx(async (t) => {
+      return await db.tx(async (t) => {
         const ev = await getEvent(t, ev0.id, true);
         if (ev.status !== "draft") throw new ApiError(409, "names were already drawn");
         const ps = await participants(t, ev.id);
         if (ps.length < 3) throw new ApiError(400, "you need at least 3 people");
         const pairs = drawCycle(ps.map((p) => p.id));
         await writePairs(t, ev.id, pairs);
-        await t.query(`update events set status = 'drawn', drawn_at = now() where id = $1`, [ev.id]);
-        return { ev, pairs, ps };
+        await t.query(`update events set status = 'drawn', drawn_at = $2::timestamptz where id = $1`, [ev.id, stamp()]);
+        const byId = new Map(ps.map((p) => [p.id, p]));
+        for (const p of ps) await notify(t, p.id, N.assignment(info(ev), byId.get(pairs.get(p.id)!)!.name));
+        return { drawn: ps.length, notJoined: ps.filter((p) => !p.pin_hash).length };
       });
-      const byId = new Map(ps.map((p) => [p.id, p]));
-      let sent = 0;
-      for (const p of ps) if (await sendMatch(ev, p, pairs, byId)) sent++;
-      return { sent, failed: ps.length - sent };
     },
 
-    async "admin.resend"(b) {
+    async "admin.rename"(b) {
       const ev = await adminEvent(b);
-      const pid = uuid(b.participantId, "participant");
+      const pid = uuid(b.participantId, "person");
+      const name = str(b.name, "name", 40)!;
       const ps = await participants(db, ev.id);
-      const p = ps.find((x) => x.id === pid);
-      if (!p) throw new ApiError(404, "participant not found");
-      let ok: boolean;
-      if (ev.status === "draft") ok = await mailParticipant(p, T.invite(info(ev), p.name, participantUrl(await pToken(p))));
-      else ok = await sendMatch(ev, p, await loadPairs(db, ev.id), new Map(ps.map((x) => [x.id, x])));
-      return { ok };
+      if (!ps.some((p) => p.id === pid)) throw new ApiError(404, "person not found");
+      if (ps.some((p) => p.id !== pid && p.name.toLowerCase() === name.toLowerCase())) throw new ApiError(400, `${name} is already in the group`);
+      await db.query(`update participants set name = $2 where id = $1`, [pid, name]);
+      return { ok: true };
     },
 
-    async "admin.editParticipant"(b) {
+    async "admin.resetPin"(b) {
       const ev = await adminEvent(b);
-      const pid = uuid(b.participantId, "participant");
-      const ps = await participants(db, ev.id);
-      const p = ps.find((x) => x.id === pid);
-      if (!p) throw new ApiError(404, "participant not found");
-      const newName = b.name === undefined ? p.name : str(b.name, "name", 40)!;
-      const newEmail = b.email === undefined ? p.email : email(b.email);
-      if (newEmail !== p.email && ps.some((x) => x.email === newEmail)) throw new ApiError(400, `${newEmail} is already in the group`);
-      if (newEmail === p.email) {
-        await db.query(`update participants set name = $2 where id = $1`, [p.id, newName]);
-        return { ok: true, emailed: false };
-      }
-      // Email changed: rotate the link so the old address can't use it, warn the
-      // old address (so a peeking organiser is visible), mail the new one.
-      const tk = await newTokenFor(p.id);
-      await db.query(
-        `update participants set name = $2, email = $3, token_hash = $4, token_enc = $5, email_status = 'pending', email_error = null where id = $1`,
-        [p.id, newName, newEmail, tk.hash, tk.enc],
-      );
-      await mailQuiet(p.email, T.emailChanged(info(ev), p.name, newEmail));
-      const updated: PRow = { ...p, name: newName, email: newEmail, token_enc: tk.enc };
-      let emailed = false;
-      if (ev.status === "draft") {
-        if (p.last_emailed_ms !== null) emailed = await mailParticipant(updated, T.invite(info(ev), newName, participantUrl(tk.token)));
-      } else {
-        const fresh = new Map(ps.map((x) => [x.id, x.id === p.id ? updated : x]));
-        emailed = await sendMatch(ev, updated, await loadPairs(db, ev.id), fresh);
-      }
-      return { ok: true, emailed };
+      const pid = uuid(b.participantId, "person");
+      await db.tx(async (t) => {
+        const r = await t.query(
+          `update participants set pin_hash = null, failed_pins = 0, locked_until = null, claimed_at = null
+           where id = $1 and event_id = $2 and pin_hash is not null returning id`,
+          [pid, ev.id],
+        );
+        if (!r.length) throw new ApiError(409, "they haven't joined yet, so there's no PIN to reset");
+        await t.query(`delete from sessions where participant_id = $1`, [pid]);
+        // Whoever claims the name next sees this, so a reset can't happen quietly.
+        await notify(t, pid, N.pinReset());
+      });
+      return { ok: true };
     },
 
-    async "admin.addParticipant"(b) {
+    async "admin.add"(b) {
       const ev0 = await adminEvent(b);
       const name = str(b.name, "name", 40)!;
-      const mail = email(b.email);
       const id = crypto.randomUUID();
-      const tk = await newTokenFor(id);
-      const res = await db.tx(async (t) => {
+      await db.tx(async (t) => {
         const ev = await getEvent(t, ev0.id, true);
         if (revealed(ev)) throw new ApiError(409, "the reveal already happened");
         const ps = await participants(t, ev.id);
-        if (ps.some((x) => x.email === mail)) throw new ApiError(400, `${mail} is already in the group`);
+        if (ps.some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new ApiError(400, `${name} is already in the group`);
         if (ps.length >= MAX_PARTICIPANTS) throw new ApiError(400, `max ${MAX_PARTICIPANTS} people`);
-        await t.query(
-          `insert into participants (id, event_id, name, email, token_hash, token_enc) values ($1, $2, $3, $4, $5, $6)`,
-          [id, ev.id, name, mail, tk.hash, tk.enc],
-        );
-        if (ev.status !== "drawn") return { ev, changed: null as null | { pairs: Pairs; giver: string } };
+        await t.query(`insert into participants (id, event_id, name, created_at) values ($1, $2, $3, $4::timestamptz)`, [id, ev.id, name, stamp()]);
+        if (ev.status !== "drawn") return;
         const { pairs, changedGiver } = spliceIn(await loadPairs(t, ev.id), id);
         await writePairs(t, ev.id, pairs);
-        return { ev, changed: { pairs, giver: changedGiver } };
+        const names = new Map([...ps.map((p) => [p.id, p.name] as [string, string]), [id, name]]);
+        await notify(t, id, N.assignment(info(ev), names.get(pairs.get(id)!)!));
+        await notify(t, changedGiver, N.assignmentChanged(name));
       });
-      if (res.changed) {
-        const ps = await participants(db, res.ev.id);
-        const byId = new Map(ps.map((p) => [p.id, p]));
-        await sendMatch(res.ev, byId.get(id)!, res.changed.pairs, byId);
-        await sendMatch(res.ev, byId.get(res.changed.giver)!, res.changed.pairs, byId, true);
-      }
       return { id };
     },
 
-    async "admin.removeParticipant"(b) {
+    async "admin.remove"(b) {
       const ev0 = await adminEvent(b);
-      const pid = uuid(b.participantId, "participant");
-      const res = await db.tx(async (t) => {
+      const pid = uuid(b.participantId, "person");
+      await db.tx(async (t) => {
         const ev = await getEvent(t, ev0.id, true);
         if (revealed(ev)) throw new ApiError(409, "the reveal already happened");
         const ps = await participants(t, ev.id);
         const p = ps.find((x) => x.id === pid);
-        if (!p) throw new ApiError(404, "participant not found");
+        if (!p) throw new ApiError(404, "person not found");
         if (p.is_organizer) throw new ApiError(400, "the organiser can't be removed");
         if (ev.status === "draft") {
           await t.query(`delete from participants where id = $1`, [pid]);
-          return null;
+          return;
         }
         if (ps.length - 1 < 3) throw new ApiError(400, "you need at least 3 people");
         const before = await loadPairs(t, ev.id);
@@ -549,20 +574,15 @@ export function createApi(deps: Deps) {
         await t.query(`delete from messages where thread_id = any($1::text[])`, [doomed]);
         await t.query(`delete from participants where id = $1`, [pid]);
         await writePairs(t, ev.id, pairs);
-        return { ev, pairs, giver: changedGiver };
+        await notify(t, changedGiver, N.assignmentChanged(ps.find((x) => x.id === pairs.get(changedGiver))!.name));
       });
-      if (res) {
-        const ps = await participants(db, res.ev.id);
-        const byId = new Map(ps.map((p) => [p.id, p]));
-        await sendMatch(res.ev, byId.get(res.giver)!, res.pairs, byId, true);
-      }
       return { ok: true };
     },
 
     async "admin.reveal"(b) {
       const ev = await adminEvent(b);
       if (ev.status !== "drawn") throw new ApiError(409, ev.status === "draft" ? "draw the names first" : "already revealed");
-      await revealEvent(ev);
+      await db.query(`update events set status = 'revealed' where id = $1`, [ev.id]);
       return { ok: true };
     },
 
@@ -573,30 +593,56 @@ export function createApi(deps: Deps) {
       return { ok: true };
     },
 
+    // ----- participant -----
+
     async me(b) {
       const { p, ev } = await me(b);
       const ps = await participants(db, ev.id);
       const byId = new Map(ps.map((x) => [x.id, x]));
       const out: Record<string, unknown> = {
         event: publicEvent(ev),
+        joinCode: ev.join_code,
         me: { name: p.name, bought: p.bought, isOrganizer: p.is_organizer },
         myWishlist: await wishlist(db, p.id),
         groupSize: ps.length,
+        joinedCount: ps.filter((x) => x.pin_hash !== null).length,
         boughtCount: ps.filter((x) => x.bought).length,
       };
-      if (ev.status === "draft") return out;
-      const pairs = await loadPairs(db, ev.id);
-      const gifteeId = pairs.get(p.id);
-      const santaId = santaOf(pairs, p.id);
-      if (gifteeId) {
-        out.giftee = { name: byId.get(gifteeId)?.name, wishlist: await wishlist(db, gifteeId) };
-        out.toGiftee = await thread(p.id, gifteeId, "santa");
+      if (ev.status !== "draft") {
+        const pairs = await loadPairs(db, ev.id);
+        const gifteeId = pairs.get(p.id);
+        const santaId = santaOf(pairs, p.id);
+        const giftee = gifteeId ? byId.get(gifteeId) : undefined;
+        if (giftee) {
+          out.giftee = { name: giftee.name, wishlist: await wishlist(db, giftee.id) };
+          out.toGiftee = await thread(p.id, giftee.id, "santa");
+        }
+        if (santaId) out.fromSanta = await thread(santaId, p.id, "giftee");
+        if (revealed(ev)) {
+          out.reveal = { mySanta: santaId ? byId.get(santaId)?.name : null, chain: chain(pairs, byId, p.id) };
+          await notifyOnce(db, p.id, N.revealLive(), true);
+        } else if (giftee && !p.bought && ev.reminder_days > 0) {
+          // Reminders are created lazily, the first time the person opens the site in the window.
+          const daysLeft = daysBetween(istDate(now().getTime()), ev.exchange_date);
+          if (daysLeft >= 0 && daysLeft <= ev.reminder_days) await notifyOnce(db, p.id, N.reminder(giftee.name, daysLeft), true);
+        }
       }
-      if (santaId) out.fromSanta = await thread(santaId, p.id, "giftee");
-      if (revealed(ev)) {
-        out.reveal = { mySanta: santaId ? byId.get(santaId)?.name : null, chain: chain(pairs, byId, p.id) };
-      }
+      out.inbox = await inbox(p.id);
       return out;
+    },
+
+    async "inbox.read"(b) {
+      const { p } = await me(b);
+      if (b.all === true) {
+        await db.query(`update inbox set read_at = $2::timestamptz where participant_id = $1 and read_at is null`, [p.id, stamp()]);
+      } else {
+        await db.query(`update inbox set read_at = $3::timestamptz where participant_id = $1 and id = $2 and read_at is null`, [
+          p.id,
+          uuid(b.id, "message"),
+          stamp(),
+        ]);
+      }
+      return { ok: true };
     },
 
     async "wishlist.save"(b) {
@@ -609,10 +655,9 @@ export function createApi(deps: Deps) {
       const priority = it.priority === undefined ? 2 : Number(it.priority);
       if (![1, 2, 3].includes(priority)) throw new ApiError(400, "bad priority");
       if (it.id) {
-        const id = uuid(it.id, "item");
         const r = await db.query(
           `update wishlist_items set title = $3, url = $4, note = $5, price = $6, priority = $7 where id = $1 and participant_id = $2 returning id`,
-          [id, p.id, title, url, note, price, priority],
+          [uuid(it.id, "item"), p.id, title, url, note, price, priority],
         );
         if (!r.length) throw new ApiError(404, "item not found");
       } else {
@@ -623,7 +668,10 @@ export function createApi(deps: Deps) {
           [p.id, title, url, note, price, priority, Number(n)],
         );
       }
-      await pingSantaAboutWishlist(ev, p);
+      if (ev.status === "drawn" && !revealed(ev)) {
+        const santa = santaOf(await loadPairs(db, ev.id), p.id);
+        if (santa) await notifyOnce(db, santa, N.wishlistUpdated(p.name));
+      }
       return { wishlist: await wishlist(db, p.id) };
     },
 
@@ -664,58 +712,20 @@ export function createApi(deps: Deps) {
       const [giver, giftee] = to === "giftee" ? [p.id, otherId] : [otherId, p.id];
       const tid = await threadId(keys, giver, giftee);
       const [{ n }] = await db.query<{ n: number }>(
-        `select count(*)::int as n from messages where thread_id = $1 and created_at > now() - interval '10 minutes'`,
-        [tid],
+        `select count(*)::int as n from messages where thread_id = $1 and created_at > $2::timestamptz`,
+        [tid, new Date(now().getTime() - 10 * 60 * 1000).toISOString()],
       );
       if (Number(n) >= 30) throw new ApiError(429, "slow down, elf");
       const fromRole = to === "giftee" ? "santa" : "giftee";
-      await db.query(`insert into messages (event_id, thread_id, from_role, body) values ($1, $2, $3, $4)`, [ev.id, tid, fromRole, body]);
-
-      // Notify the other side, at most once per 10 minutes per thread direction.
-      const [last] = await db.query<{ at: number }>(
-        `select (extract(epoch from last_at) * 1000)::float8 as at from thread_notify where thread_id = $1 and to_role = $2`,
-        [tid, to],
-      );
-      if (!last || now().getTime() - last.at >= CHAT_NOTIFY_MS) {
-        await db.query(
-          `insert into thread_notify (thread_id, to_role, last_at) values ($1, $2, $3::timestamptz)
-           on conflict (thread_id, to_role) do update set last_at = excluded.last_at`,
-          [tid, to, stamp()],
-        );
-        const [other] = await db.query<PRow>(`select ${P_COLS} from participants where id = $1`, [otherId]);
-        if (other) {
-          const mail = T.chatMessage(info(ev), other.name, fromRole, to === "santa" ? p.name : null, participantUrl(await pToken(other)));
-          await defer(mailQuiet(other.email, mail));
-        }
-      }
-      return { thread: to === "giftee" ? await thread(giver, giftee, "santa") : await thread(giver, giftee, "giftee") };
-    },
-
-    async lost(b) {
-      const addr = email(b.email);
-      const work = (async () => {
-        const ps = await db.query<PRow & { event_name: string }>(
-          `select ${P_COLS}, (select e.name from events e where e.id = participants.event_id) as event_name
-           from participants
-           where email = $1 and event_id in (select id from events where created_at > now() - interval '400 days')
-           order by created_at desc`,
-          [addr],
-        );
-        if (!ps.length) return;
-        if (ps.some((p) => p.last_emailed_ms && now().getTime() - p.last_emailed_ms < LOST_THROTTLE_MS)) return;
-        const links: { eventName: string; url: string; admin: boolean }[] = [];
-        for (const p of ps) {
-          links.push({ eventName: p.event_name, url: participantUrl(await pToken(p)), admin: false });
-          if (p.is_organizer) {
-            const ev = await getEvent(db, p.event_id);
-            links.push({ eventName: p.event_name, url: adminUrl(await open(keys, ev.admin_token_enc, `admin:${ev.id}`)), admin: true });
-          }
-        }
-        await mailQuiet(addr, T.yourLinks(links));
-        await db.query(`update participants set last_emailed_at = $2::timestamptz where id = any($1::uuid[])`, [ps.map((p) => p.id), stamp()]);
-      })();
-      await defer(work);
-      return { ok: true };
+      await db.query(`insert into messages (event_id, thread_id, from_role, body, created_at) values ($1, $2, $3, $4, $5::timestamptz)`, [
+        ev.id,
+        tid,
+        fromRole,
+        body,
+        stamp(),
+      ]);
+      await notifyOnce(db, otherId, to === "giftee" ? N.santaWrote() : N.gifteeReplied(p.name));
+      return { thread: await thread(giver, giftee, fromRole) };
     },
 
     async reveal(b) {
@@ -733,50 +743,11 @@ export function createApi(deps: Deps) {
     },
   };
 
-  async function revealEvent(ev: EventRow) {
-    const r = await db.query(`update events set status = 'revealed' where id = $1 and status = 'drawn' returning id`, [ev.id]);
-    if (!r.length) return;
-    for (const p of await participants(db, ev.id)) {
-      await mailQuiet(p.email, T.revealLive(info(ev), p.name, participantUrl(await pToken(p))));
-    }
-  }
-
-  /** Daily job: reminders + automatic reveal. */
-  async function cron() {
-    const nowMs = now().getTime();
-    const today = istDate(nowMs);
-    let reminders = 0;
-    let reveals = 0;
-    const evs = await db.query<EventRow>(`select ${EVENT_COLS} from events where status = 'drawn'`);
-    for (const ev of evs) {
-      if (nowMs >= ev.reveal_ms) {
-        await revealEvent(ev);
-        reveals++;
-        continue;
-      }
-      const daysLeft = daysBetween(today, ev.exchange_date);
-      if (ev.reminder_days > 0 && !ev.reminder_sent_at && daysLeft >= 0 && daysLeft <= ev.reminder_days) {
-        await db.query(`update events set reminder_sent_at = now() where id = $1`, [ev.id]);
-        const ps = await participants(db, ev.id);
-        const byId = new Map(ps.map((p) => [p.id, p]));
-        const pairs = await loadPairs(db, ev.id);
-        for (const p of ps.filter((x) => !x.bought)) {
-          const giftee = byId.get(pairs.get(p.id)!);
-          if (!giftee) continue;
-          await mailQuiet(p.email, T.reminder(info(ev), p.name, giftee.name, participantUrl(await pToken(p)), daysLeft));
-          reminders++;
-        }
-      }
-    }
-    return { reminders, reveals };
-  }
-
   return {
     async handle(action: string, body: Body): Promise<unknown> {
       const fn = Object.hasOwn(actions, action) ? actions[action] : undefined;
       if (!fn) throw new ApiError(404, "unknown action");
       return await fn(body);
     },
-    cron,
   };
 }

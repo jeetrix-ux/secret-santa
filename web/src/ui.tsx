@@ -8,7 +8,7 @@ export function Shell({ children, wide = false }: { children: ReactNode; wide?: 
       <div className="ribbon" aria-hidden="true" />
       {IS_LOCAL && (
         <div className="devbar">
-          Local test mode: nothing is really emailed. Read the "sent" mail in the <Link to="/mailbox">test inbox</Link>.
+          Test mode: everything is saved only in this browser. Sign out and open the group link again to try being someone else.
         </div>
       )}
       <header className="topbar">
@@ -17,7 +17,7 @@ export function Shell({ children, wide = false }: { children: ReactNode; wide?: 
           Secret Santa
         </Link>
         <nav>
-          <Link to="/lost">Lost your link?</Link>
+          <Link to="/new">New Secret Santa</Link>
         </nav>
       </header>
       <main className={wide ? 'page wide' : 'page'}>{children}</main>
@@ -37,16 +37,6 @@ export function ErrorNote({ error }: { error: unknown }) {
 
 export function Loading({ label = 'Checking the list twice…' }: { label?: string }) {
   return <div className="loading" role="status">{label}</div>
-}
-
-export function NotFound({ what = 'link' }: { what?: string }) {
-  return (
-    <div className="sheet">
-      <h2>This {what} doesn't work</h2>
-      <p>It may be mistyped, or the organiser changed your email (that makes a new link).</p>
-      <Link className="btn" to="/lost">Email me my links</Link>
-    </div>
-  )
 }
 
 /** Load once, with reload + optimistic set. */

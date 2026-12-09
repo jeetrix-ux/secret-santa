@@ -1,6 +1,9 @@
 -- Secret Santa schema. Every read/write goes through the `api` Edge Function
--- (service role / direct DB connection). RLS is on with no policies, so the
--- public anon key cannot touch any table.
+-- (direct DB connection). RLS is on with no policies, so the public anon key
+-- cannot touch any table.
+--
+-- No email: people join with a group link, pick their name and set a PIN.
+-- Notifications go to an in-site inbox, stored encrypted.
 
 create table events (
   id               uuid primary key default gen_random_uuid(),
@@ -12,10 +15,9 @@ create table events (
   message          text check (char_length(message) <= 1000),
   reminder_days    int  not null default 3 check (reminder_days between 0 and 30),
   admin_token_hash text not null unique,
-  admin_token_enc  text not null,
+  join_code        text not null unique,
   status           text not null default 'draft' check (status in ('draft', 'drawn', 'revealed')),
   drawn_at         timestamptz,
-  reminder_sent_at timestamptz,
   created_at       timestamptz not null default now()
 );
 
@@ -23,23 +25,26 @@ create table participants (
   id                 uuid primary key default gen_random_uuid(),
   event_id           uuid not null references events (id) on delete cascade,
   name               text not null check (char_length(name) between 1 and 40),
-  email              text not null check (char_length(email) between 3 and 254),
   is_organizer       boolean not null default false,
-  token_hash         text not null unique,
-  token_enc          text not null,
+  pin_hash           text,            -- null = nobody has claimed this name yet
+  failed_pins        int not null default 0,
+  locked_until       timestamptz,
+  claimed_at         timestamptz,
+  last_seen_at       timestamptz,
   bought             boolean not null default false,
-  email_status       text not null default 'pending' check (email_status in ('pending', 'sent', 'failed')),
-  email_error        text,
-  last_emailed_at    timestamptz,
-  wishlist_pinged_at timestamptz,
   created_at         timestamptz not null default now(),
-  unique (event_id, email)
+  unique (event_id, name)
 );
 create index participants_event_idx on participants (event_id);
-create index participants_email_idx on participants (lower(email));
+
+create table sessions (
+  token_hash     text primary key,
+  participant_id uuid not null references participants (id) on delete cascade,
+  created_at     timestamptz not null default now()
+);
+create index sessions_participant_idx on sessions (participant_id);
 
 -- giftee_enc = AES-GCM(ASSIGNMENT_KEY, giftee_id, aad = giver_id).
--- The table alone never says who gives to whom.
 create table assignments (
   giver_id   uuid primary key references participants (id) on delete cascade,
   event_id   uuid not null references events (id) on delete cascade,
@@ -71,24 +76,33 @@ create table messages (
 );
 create index messages_thread_idx on messages (thread_id, created_at);
 
-create table thread_notify (
-  thread_id text not null,
-  to_role   text not null,
-  last_at   timestamptz not null,
-  primary key (thread_id, to_role)
+-- In-site inbox. title/body sealed with aad = participant id, because some
+-- items name the giftee.
+create table inbox (
+  id             uuid primary key default gen_random_uuid(),
+  participant_id uuid not null references participants (id) on delete cascade,
+  kind           text not null,
+  title_enc      text not null,
+  body_enc       text not null,
+  tab            text,
+  read_at        timestamptz,
+  created_at     timestamptz not null default now(),
+  seq            bigint generated always as identity
 );
+create index inbox_participant_idx on inbox (participant_id, created_at desc);
 
 alter table events          enable row level security;
 alter table participants    enable row level security;
+alter table sessions        enable row level security;
 alter table assignments     enable row level security;
 alter table wishlist_items  enable row level security;
 alter table messages        enable row level security;
-alter table thread_notify   enable row level security;
+alter table inbox           enable row level security;
 
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'anon') then
-    revoke all on events, participants, assignments, wishlist_items, messages, thread_notify
+    revoke all on events, participants, sessions, assignments, wishlist_items, messages, inbox
       from anon, authenticated;
   end if;
 end $$;

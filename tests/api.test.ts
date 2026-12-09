@@ -1,145 +1,149 @@
 import { readFileSync } from "node:fs";
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { createApi } from "../supabase/functions/_shared/handler.ts";
-import type { Db, Mail } from "../supabase/functions/_shared/db.ts";
-import { generateKeyB64, importKeys } from "../supabase/functions/_shared/crypto.ts";
+import type { Db } from "../supabase/functions/_shared/db.ts";
+import { generateKeyB64, hashPin, importKeys, verifyPin } from "../supabase/functions/_shared/crypto.ts";
 
 const MIGRATION = readFileSync(new URL("../supabase/migrations/20261209000000_init.sql", import.meta.url), "utf8");
-const SITE = "https://example.test/santa";
 
-function adapt(q: { query: (t: string, p?: unknown[]) => Promise<{ rows: unknown[] }> }): Db {
-  return {
-    query: async <T>(t: string, p?: unknown[]) => (await q.query(t, p)).rows as T[],
-    tx: () => {
-      throw new Error("nested tx");
-    },
-  };
-}
+type Q = { query: (t: string, p?: unknown[]) => Promise<{ rows: unknown[] }> };
+const adapt = (q: Q): Db => ({
+  query: async <T>(t: string, p?: unknown[]) => (await q.query(t, p)).rows as T[],
+  tx: () => {
+    throw new Error("nested tx");
+  },
+});
 
-async function setup(clock = { ms: Date.parse("2026-12-10T06:00:00Z") }) {
+async function setup() {
   const pg = new PGlite();
   await pg.exec(MIGRATION);
-  const db: Db = {
-    ...adapt(pg),
-    tx: (fn) => pg.transaction((t) => fn(adapt(t))),
-  };
-  const mails: Mail[] = [];
-  let failFor: string | null = null;
-  const api = createApi({
-    db,
-    mailer: {
-      send: async (m) => {
-        if (failFor && m.to === failFor) throw new Error("smtp down");
-        mails.push(m);
-      },
-    },
-    keys: await importKeys(generateKeyB64()),
-    siteUrl: SITE,
-    createPasscode: "hohoho",
-    now: () => new Date(clock.ms),
-  });
-  return { api, mails, pg, clock, failNext: (to: string | null) => (failFor = to) };
+  const clock = { ms: Date.parse("2026-12-10T06:00:00Z") };
+  const db: Db = { ...adapt(pg), tx: (fn) => pg.transaction((t) => fn(adapt(t))) };
+  const api = createApi({ db, keys: await importKeys(generateKeyB64()), siteUrl: "https://x.test/santa", now: () => new Date(clock.ms) });
+  const call = <T = any>(action: string, body: Record<string, unknown> = {}) => api.handle(action, body) as Promise<T>;
+  return { api, call, pg, clock };
 }
 
-const people = [
-  { name: "Abiram", email: "abiram@x.test" },
-  { name: "Steve", email: "steve@x.test" },
-  { name: "Pranav", email: "pranav@x.test" },
-  { name: "Noel", email: "noel@x.test" },
-];
+type Ctx = Awaited<ReturnType<typeof setup>>;
+const NAMES = ["Abiram", "Steve", "Pranav", "Noel"];
 
-const tokenIn = (m: Mail) => m.text.match(/#\/p\/([A-Za-z0-9_-]+)/)?.[1];
-const adminTokenIn = (m: Mail) => m.text.match(/#\/admin\/([A-Za-z0-9_-]+)/)?.[1];
-
-async function createEvent(api: Awaited<ReturnType<typeof setup>>["api"]) {
-  return (await api.handle("create", {
-    passcode: "hohoho",
+async function createEvent(ctx: Ctx) {
+  return await ctx.call<{ eventId: string; adminToken: string; joinCode: string; session: string }>("create", {
     event: { name: "54 Bikinis Xmas", exchangeDate: "2026-12-24", budget: "₹500", location: "Room 3131", message: "No socks." },
-    organizer: { name: "Jeet", email: "Jeet@X.test" },
-    participants: [...people, { name: "", email: "" }],
-  })) as { eventId: string; adminToken: string };
+    organizer: { name: "Jeet", pin: "1234" },
+    participants: [...NAMES, "", "  "],
+  });
 }
 
-async function expectStatus(p: Promise<unknown>, status: number) {
+async function joinAll(ctx: Ctx, code: string) {
+  const { people } = await ctx.call<{ people: { id: string; name: string; joined: boolean }[] }>("join.get", { code });
+  const sessions = new Map<string, string>();
+  for (const p of people.filter((x) => !x.joined)) {
+    const { session } = await ctx.call("join.claim", { code, participantId: p.id, pin: "0000" });
+    sessions.set(p.name, session);
+  }
+  return { people, sessions };
+}
+
+async function rejects(p: Promise<unknown>, status: number) {
   await expect(p).rejects.toMatchObject({ status });
 }
 
-describe("create + admin", () => {
-  let ctx: Awaited<ReturnType<typeof setup>>;
-  beforeEach(async () => (ctx = await setup()));
+describe("PIN hashing", () => {
+  it("verifies the right PIN only", async () => {
+    const h = await hashPin("4821");
+    expect(await verifyPin("4821", h)).toBe(true);
+    expect(await verifyPin("4822", h)).toBe(false);
+    expect(h).not.toContain("4821");
+  });
+});
 
-  it("needs the passcode", async () => {
-    await expectStatus(ctx.api.handle("create", { passcode: "nope" }), 403);
+describe("create + join", () => {
+  it("validates names and PIN", async () => {
+    const ctx = await setup();
+    const base = { event: { name: "X", exchangeDate: "2026-12-24" }, organizer: { name: "J", pin: "1234" } };
+    await rejects(ctx.call("create", { ...base, participants: ["A"] }), 400);
+    await rejects(ctx.call("create", { ...base, participants: ["A", "a"] }), 400);
+    await rejects(ctx.call("create", { ...base, organizer: { name: "J", pin: "12" }, participants: ["A", "B"] }), 400);
   });
 
-  it("validates people", async () => {
-    const base = { passcode: "hohoho", event: { name: "X", exchangeDate: "2026-12-24" }, organizer: { name: "J", email: "j@x.test" } };
-    await expectStatus(ctx.api.handle("create", { ...base, participants: [{ name: "A", email: "a@x.test" }] }), 400);
-    await expectStatus(ctx.api.handle("create", { ...base, participants: [{ name: "A", email: "J@x.test" }, { name: "B", email: "b@x.test" }] }), 400);
-    await expectStatus(ctx.api.handle("create", { ...base, participants: [{ name: "A", email: "nope" }, { name: "B", email: "b@x.test" }] }), 400);
+  it("organiser is joined and gets their links in the inbox", async () => {
+    const ctx = await setup();
+    const ev = await createEvent(ctx);
+    const me = await ctx.call("me", { session: ev.session });
+    expect(me.me).toMatchObject({ name: "Jeet", isOrganizer: true });
+    const links = me.inbox.find((m: any) => m.kind === "organizer");
+    expect(links.body).toContain(`#/admin/${ev.adminToken}`);
+    expect(links.body).toContain(`#/join/${ev.joinCode}`);
+    // Inbox text is encrypted at rest.
+    const raw = await ctx.pg.query<{ body_enc: string }>("select body_enc from inbox");
+    expect(raw.rows.some((r) => r.body_enc.includes("admin"))).toBe(false);
   });
 
-  it("creates, mails the organiser link and never shows pairings", async () => {
-    const { adminToken } = await createEvent(ctx.api);
-    expect(ctx.mails).toHaveLength(1);
-    expect(ctx.mails[0].to).toBe("jeet@x.test");
-    expect(adminTokenIn(ctx.mails[0])).toBe(adminToken);
+  it("claim once, then log in with the PIN; lockout after 5 misses", async () => {
+    const ctx = await setup();
+    const ev = await createEvent(ctx);
+    const { people } = await ctx.call("join.get", { code: ev.joinCode });
+    expect(people.map((p: any) => [p.name, p.joined])).toEqual([["Jeet", true], ...NAMES.map((n) => [n, false])]);
+    const steve = people.find((p: any) => p.name === "Steve");
+    const { session } = await ctx.call("join.claim", { code: ev.joinCode, participantId: steve.id, pin: "4821" });
+    expect((await ctx.call("me", { session })).me.name).toBe("Steve");
+    await rejects(ctx.call("join.claim", { code: ev.joinCode, participantId: steve.id, pin: "9999" }), 409);
 
-    await ctx.api.handle("admin.draw", { adminToken });
-    const view = (await ctx.api.handle("admin.get", { adminToken })) as { participants: unknown[] };
-    expect(view.participants).toHaveLength(5);
-    const json = JSON.stringify(view);
-    expect(json).not.toMatch(/giftee|santa"|assignment/i);
-    // The only participant link exposed is the organiser's own.
-    const links = json.match(/#\/p\/[A-Za-z0-9_-]+/g) ?? [];
-    expect(links).toHaveLength(1);
+    for (let i = 0; i < 4; i++) await rejects(ctx.call("join.login", { code: ev.joinCode, participantId: steve.id, pin: "0000" }), 403);
+    await rejects(ctx.call("join.login", { code: ev.joinCode, participantId: steve.id, pin: "0000" }), 429);
+    await rejects(ctx.call("join.login", { code: ev.joinCode, participantId: steve.id, pin: "4821" }), 429); // locked
+    ctx.clock.ms += 16 * 60 * 1000;
+    const again = await ctx.call("join.login", { code: ev.joinCode, participantId: steve.id, pin: "4821" });
+    expect((await ctx.call("me", { session: again.session })).me.name).toBe("Steve");
+
+    await ctx.call("logout", { session });
+    await rejects(ctx.call("me", { session }), 401);
   });
 
-  it("rejects a wrong admin or participant token", async () => {
-    await createEvent(ctx.api);
-    await expectStatus(ctx.api.handle("admin.get", { adminToken: "x".repeat(43) }), 404);
-    await expectStatus(ctx.api.handle("me", { token: "y".repeat(43) }), 404);
-    await expectStatus(ctx.api.handle("me", { token: "<script>" }), 404);
+  it("rejects bad links and sessions", async () => {
+    const ctx = await setup();
+    await createEvent(ctx);
+    await rejects(ctx.call("admin.get", { adminToken: "x".repeat(43) }), 404);
+    await rejects(ctx.call("join.get", { code: "nope-nope-nope" }), 404);
+    await rejects(ctx.call("me", { session: "y".repeat(43) }), 401);
+    await rejects(ctx.call("me", { session: "<script>" }), 404);
   });
 });
 
 describe("full flow", () => {
-  it("invite, wishlist, draw, chat, reminders, add/remove, reveal", async () => {
+  it("draw, inbox, wishlist, chat, reminders, add/remove, PIN reset, reveal", async () => {
     const ctx = await setup();
-    const { api, mails } = ctx;
-    const { eventId, adminToken } = await createEvent(api);
+    const ev = await createEvent(ctx);
+    const { sessions } = await joinAll(ctx, ev.joinCode);
+    sessions.set("Jeet", ev.session);
 
-    // Invites before the draw; people can start wishlists.
-    const inv = (await api.handle("admin.invite", { adminToken })) as { sent: number };
-    expect(inv.sent).toBe(5);
-    const tokens = new Map<string, string>(); // email -> token
-    for (const m of mails.slice(1)) tokens.set(m.to, tokenIn(m)!);
-    expect(tokens.size).toBe(5);
-
-    const steveTok = tokens.get("steve@x.test")!;
-    await expectStatus(api.handle("wishlist.save", { token: steveTok, item: { title: "Hack", url: "javascript:alert(1)" } }), 400);
-    const saved = (await api.handle("wishlist.save", { token: steveTok, item: { title: "Hoodie", url: "amazon.in/hoodie", price: "₹900", priority: 1 } })) as { wishlist: { url: string }[] };
+    // Wishlist before the draw.
+    const steve = sessions.get("Steve")!;
+    await rejects(ctx.call("wishlist.save", { session: steve, item: { title: "Hack", url: "javascript:alert(1)" } }), 400);
+    const saved = await ctx.call("wishlist.save", { session: steve, item: { title: "Hoodie", url: "amazon.in/hoodie", priority: 1 } });
     expect(saved.wishlist[0].url).toBe("https://amazon.in/hoodie");
-    await expectStatus(api.handle("bought", { token: steveTok, value: true }), 409);
+    await rejects(ctx.call("bought", { session: steve, value: true }), 409);
 
-    // Draw.
-    mails.length = 0;
-    const drawn = (await api.handle("admin.draw", { adminToken })) as { sent: number };
-    expect(drawn.sent).toBe(5);
-    await expectStatus(api.handle("admin.draw", { adminToken }), 409);
-    expect(mails.every((m) => tokens.get(m.to) === tokenIn(m))).toBe(true); // same links as invites
+    // Admin view never has pairings.
+    const draw = await ctx.call("admin.draw", { adminToken: ev.adminToken });
+    expect(draw).toEqual({ drawn: 5, notJoined: 0 });
+    await rejects(ctx.call("admin.draw", { adminToken: ev.adminToken }), 409);
+    const adminView = await ctx.call("admin.get", { adminToken: ev.adminToken });
+    expect(JSON.stringify(adminView)).not.toMatch(/giftee|santa"|assignment|pin_hash|pbkdf2/i);
 
     const mapping = async () => {
       const m = new Map<string, string>();
-      for (const [, tok] of tokens) {
-        const r = (await api.handle("me", { token: tok })) as { me: { name: string }; giftee: { name: string } };
+      for (const [, s] of sessions) {
+        const r = await ctx.call("me", { session: s });
         m.set(r.me.name, r.giftee.name);
       }
       return m;
     };
     const assertCycle = (m: Map<string, string>) => {
-      let cur = [...m.keys()][0];
+      const start = [...m.keys()][0];
+      let cur = start;
       const seen = new Set<string>();
       for (let i = 0; i < m.size; i++) {
         seen.add(cur);
@@ -147,139 +151,113 @@ describe("full flow", () => {
         cur = m.get(cur)!;
       }
       expect(seen.size).toBe(m.size);
-      expect(cur).toBe([...m.keys()][0]);
+      expect(cur).toBe(start);
     };
     const pairs = await mapping();
     assertCycle(pairs);
-    // Mail says the same giftee as the page.
-    for (const m of mails) {
-      const me = [...tokens].find(([, t]) => t === tokenIn(m))!;
-      const r = (await api.handle("me", { token: me[1] })) as { giftee: { name: string } };
-      expect(m.text).toContain(`Secret Santa for: ${r.giftee.name}`);
+
+    // Inbox has the assignment, matching the page.
+    for (const [name, s] of sessions) {
+      const r = await ctx.call("me", { session: s });
+      const a = r.inbox.find((m: any) => m.kind === "assignment");
+      expect(a.body).toContain(`Secret Santa for ${pairs.get(name)}.`);
+      expect(a.read).toBe(false);
     }
 
-    // Steve's Santa sees Steve's wishlist.
+    // Santa sees Steve's wishlist; Steve's edits nudge the Santa once until read.
     const steveSanta = [...pairs].find(([, r]) => r === "Steve")![0];
-    const nameToEmail = new Map([["Jeet", "jeet@x.test"], ...people.map((p) => [p.name, p.email] as [string, string])]);
-    const santaTok = tokens.get(nameToEmail.get(steveSanta)!)!;
-    const santaView = (await api.handle("me", { token: santaTok })) as { giftee: { name: string; wishlist: { title: string }[] } };
-    expect(santaView.giftee.wishlist[0].title).toBe("Hoodie");
-
-    // Wishlist ping to Santa, once.
-    mails.length = 0;
-    await api.handle("wishlist.save", { token: steveTok, item: { title: "Socks (jk)" } });
-    await api.handle("wishlist.save", { token: steveTok, item: { title: "Book" } });
-    expect(mails.filter((m) => m.subject.includes("updated their wishlist"))).toHaveLength(1);
-    expect(mails[0].to).toBe(nameToEmail.get(steveSanta));
+    const santa = sessions.get(steveSanta)!;
+    expect((await ctx.call("me", { session: santa })).giftee.wishlist[0].title).toBe("Hoodie");
+    await ctx.call("wishlist.save", { session: steve, item: { title: "Book" } });
+    await ctx.call("wishlist.save", { session: steve, item: { title: "Coffee" } });
+    let santaInbox = (await ctx.call("me", { session: santa })).inbox;
+    expect(santaInbox.filter((m: any) => m.kind === "wishlist")).toHaveLength(1);
+    await ctx.call("inbox.read", { session: santa, all: true });
+    await ctx.call("wishlist.save", { session: steve, item: { title: "Socks (jk)" } });
+    santaInbox = (await ctx.call("me", { session: santa })).inbox;
+    expect(santaInbox.filter((m: any) => m.kind === "wishlist")).toHaveLength(2);
+    expect(santaInbox.filter((m: any) => !m.read)).toHaveLength(1);
 
     // Anonymous chat.
-    mails.length = 0;
-    const sent = (await api.handle("chat.send", { token: santaTok, to: "giftee", body: "What size hoodie?" })) as { thread: unknown[] };
-    expect(sent.thread).toHaveLength(1);
-    await api.handle("chat.send", { token: santaTok, to: "giftee", body: "Colour?" });
-    expect(mails).toHaveLength(1); // throttled
-    expect(mails[0].to).toBe("steve@x.test");
-    expect(mails[0].text).not.toContain(steveSanta);
-    const steveView = (await api.handle("me", { token: steveTok })) as { fromSanta: { mine: boolean; body: string }[] };
-    expect(steveView.fromSanta.map((x) => [x.mine, x.body])).toEqual([[false, "What size hoodie?"], [false, "Colour?"]]);
+    const sent = await ctx.call("chat.send", { session: santa, to: "giftee", body: "What size hoodie?" });
+    expect(sent.thread).toEqual([{ mine: true, body: "What size hoodie?", at: expect.any(String) }]);
+    const steveView = await ctx.call("me", { session: steve });
+    expect(steveView.fromSanta.map((x: any) => [x.mine, x.body])).toEqual([[false, "What size hoodie?"]]);
+    expect(steveView.inbox[0].kind).toBe("chat-santa");
     expect(JSON.stringify(steveView)).not.toContain(`"${steveSanta}"`);
-    mails.length = 0;
-    await api.handle("chat.send", { token: steveTok, to: "santa", body: "L, black" });
-    expect(mails[0].to).toBe(nameToEmail.get(steveSanta));
-    expect(mails[0].subject).toContain("Steve replied");
-    const santaThread = (await api.handle("me", { token: santaTok })) as { toGiftee: { mine: boolean; body: string }[] };
-    expect(santaThread.toGiftee.map((x) => x.mine)).toEqual([true, true, false]);
+    await ctx.call("chat.send", { session: steve, to: "santa", body: "L, black" });
+    const santaView = await ctx.call("me", { session: santa });
+    expect(santaView.toGiftee.map((x: any) => x.mine)).toEqual([true, false]);
+    expect(santaView.inbox[0].title).toContain("Steve replied");
 
-    // Bought + reminder 2 days before (reminder window is 3 days).
-    await api.handle("bought", { token: steveTok, value: true });
-    mails.length = 0;
+    // Reminder appears lazily inside the window, once, and not for buyers.
+    await ctx.call("bought", { session: steve, value: true });
     ctx.clock.ms = Date.parse("2026-12-22T05:00:00Z");
-    expect(await api.cron()).toEqual({ reminders: 4, reveals: 0 });
-    expect(mails.some((m) => m.to === "steve@x.test")).toBe(false);
-    expect(await api.cron()).toEqual({ reminders: 0, reveals: 0 });
+    const remind = async (s: string) => (await ctx.call("me", { session: s })).inbox.filter((m: any) => m.kind === "reminder").length;
+    expect(await remind(steve)).toBe(0);
+    expect(await remind(santa)).toBe(1);
+    expect(await remind(santa)).toBe(1);
 
-    // Add someone after the draw.
-    mails.length = 0;
-    await api.handle("admin.addParticipant", { adminToken, name: "Tarun", email: "tarun@x.test" });
-    expect(mails).toHaveLength(2);
-    expect(mails.filter((m) => m.subject.includes("changed"))).toHaveLength(1);
-    tokens.set("tarun@x.test", tokenIn(mails.find((m) => m.to === "tarun@x.test")!)!);
-    nameToEmail.set("Tarun", "tarun@x.test");
+    // Add after the draw: newcomer joins and has a match; one giver is told.
+    await ctx.call("admin.add", { adminToken: ev.adminToken, name: "Tarun" });
+    const after = await ctx.call("join.get", { code: ev.joinCode });
+    const tarun = after.people.find((p: any) => p.name === "Tarun");
+    expect(tarun.joined).toBe(false);
+    sessions.set("Tarun", (await ctx.call("join.claim", { code: ev.joinCode, participantId: tarun.id, pin: "5555" })).session);
+    const m2 = await mapping();
+    assertCycle(m2);
+    const changed = [...m2].filter(([g, r]) => pairs.get(g) !== undefined && pairs.get(g) !== r).map(([g]) => g);
+    expect(changed).toHaveLength(1);
+    const changedInbox = (await ctx.call("me", { session: sessions.get(changed[0])! })).inbox;
+    expect(changedInbox.some((m: any) => m.title.includes("match changed") && !m.read)).toBe(true);
+
+    // Remove someone.
+    const admin = await ctx.call("admin.get", { adminToken: ev.adminToken });
+    const jeetId = admin.participants.find((p: any) => p.isOrganizer).id;
+    await rejects(ctx.call("admin.remove", { adminToken: ev.adminToken, participantId: jeetId }), 400);
+    const noel = admin.participants.find((p: any) => p.name === "Noel");
+    await ctx.call("admin.remove", { adminToken: ev.adminToken, participantId: noel.id });
+    await rejects(ctx.call("me", { session: sessions.get("Noel")! }), 401);
+    sessions.delete("Noel");
     assertCycle(await mapping());
 
-    // Remove someone (not the organiser).
-    const view = (await api.handle("admin.get", { adminToken })) as { participants: { id: string; name: string; isOrganizer: boolean }[] };
-    const jeetId = view.participants.find((p) => p.isOrganizer)!.id;
-    await expectStatus(api.handle("admin.removeParticipant", { adminToken, participantId: jeetId }), 400);
-    const noel = view.participants.find((p) => p.name === "Noel")!;
-    mails.length = 0;
-    await api.handle("admin.removeParticipant", { adminToken, participantId: noel.id });
-    expect(mails).toHaveLength(1);
-    expect(mails[0].subject).toContain("changed");
-    tokens.delete("noel@x.test");
-    assertCycle(await mapping());
+    // PIN reset: old session dies, the next claimer is told it happened.
+    const pranav = admin.participants.find((p: any) => p.name === "Pranav");
+    await ctx.call("admin.resetPin", { adminToken: ev.adminToken, participantId: pranav.id });
+    await rejects(ctx.call("me", { session: sessions.get("Pranav")! }), 401);
+    const ps = (await ctx.call("join.claim", { code: ev.joinCode, participantId: pranav.id, pin: "7777" })).session;
+    sessions.set("Pranav", ps);
+    expect((await ctx.call("me", { session: ps })).inbox.some((m: any) => m.kind === "pin-reset")).toBe(true);
 
-    // Change an email: old link dies, old address is warned, new address gets the match.
-    const pranav = view.participants.find((p) => p.name === "Pranav")!;
-    const oldTok = tokens.get("pranav@x.test")!;
-    mails.length = 0;
-    await api.handle("admin.editParticipant", { adminToken, participantId: pranav.id, email: "krishna@x.test" });
-    await expectStatus(api.handle("me", { token: oldTok }), 404);
-    expect(mails.map((m) => m.to).sort()).toEqual(["krishna@x.test", "pranav@x.test"]);
-    tokens.delete("pranav@x.test");
-    tokens.set("krishna@x.test", tokenIn(mails.find((m) => m.to === "krishna@x.test")!)!);
-
-    // Reveal locked, then admin reveals.
-    const locked = (await api.handle("reveal", { eventId })) as { locked: boolean };
-    expect(locked.locked).toBe(true);
+    // Reveal.
+    expect((await ctx.call("reveal", { eventId: ev.eventId })).locked).toBe(true);
     const final = await mapping();
-    mails.length = 0;
-    await api.handle("admin.reveal", { adminToken });
-    expect(mails).toHaveLength(5);
-    const rev = (await api.handle("reveal", { eventId })) as { chain: { santa: string; giftee: string }[] };
+    await ctx.call("admin.reveal", { adminToken: ev.adminToken });
+    const rev = await ctx.call("reveal", { eventId: ev.eventId });
     expect(rev.chain).toHaveLength(5);
-    for (const { santa, giftee } of rev.chain) expect(final.get(santa)).toBe(giftee);
-    const steveRev = (await api.handle("me", { token: steveTok })) as { reveal: { mySanta: string } };
+    for (const { santa: s, giftee } of rev.chain) expect(final.get(s)).toBe(giftee);
+    const steveRev = await ctx.call("me", { session: steve });
     expect(final.get(steveRev.reveal.mySanta)).toBe("Steve");
-    await expectStatus(api.handle("admin.addParticipant", { adminToken, name: "Late", email: "late@x.test" }), 409);
+    expect(steveRev.inbox[0].kind).toBe("reveal");
+    await rejects(ctx.call("admin.add", { adminToken: ev.adminToken, name: "Late" }), 409);
   });
 
-  it("auto-reveals at reveal time via cron", async () => {
+  it("auto-reveals at the reveal time without any job", async () => {
     const ctx = await setup();
-    const { adminToken, eventId } = await createEvent(ctx.api);
-    await ctx.api.handle("admin.draw", { adminToken });
-    ctx.clock.ms = Date.parse("2026-12-24T14:31:00Z"); // 20:01 IST on the day
-    const r = await ctx.api.cron();
-    expect(r.reveals).toBe(1);
-    expect(((await ctx.api.handle("reveal", { eventId })) as { locked: boolean }).locked).toBe(false);
+    const ev = await createEvent(ctx);
+    await ctx.call("admin.draw", { adminToken: ev.adminToken });
+    expect((await ctx.call("reveal", { eventId: ev.eventId })).locked).toBe(true);
+    ctx.clock.ms = Date.parse("2026-12-24T14:31:00Z"); // 20:01 IST
+    expect((await ctx.call("reveal", { eventId: ev.eventId })).locked).toBe(false);
   });
 
-  it("marks failed emails and lets the organiser resend", async () => {
+  it("people who join after the draw find their match waiting", async () => {
     const ctx = await setup();
-    const { adminToken } = await createEvent(ctx.api);
-    ctx.failNext("noel@x.test");
-    const r = (await ctx.api.handle("admin.draw", { adminToken })) as { sent: number; failed: number };
-    expect(r).toEqual({ sent: 4, failed: 1 });
-    let view = (await ctx.api.handle("admin.get", { adminToken })) as { participants: { id: string; name: string; emailStatus: string }[] };
-    const noel = view.participants.find((p) => p.name === "Noel")!;
-    expect(noel.emailStatus).toBe("failed");
-    ctx.failNext(null);
-    await ctx.api.handle("admin.resend", { adminToken, participantId: noel.id });
-    view = (await ctx.api.handle("admin.get", { adminToken })) as typeof view;
-    expect(view.participants.find((p) => p.name === "Noel")!.emailStatus).toBe("sent");
-  });
-
-  it("lost link re-mails existing links (and the admin link) without leaking", async () => {
-    const ctx = await setup();
-    const { adminToken } = await createEvent(ctx.api);
-    ctx.mails.length = 0;
-    expect(await ctx.api.handle("lost", { email: "nobody@x.test" })).toEqual({ ok: true });
-    expect(ctx.mails).toHaveLength(0);
-    await ctx.api.handle("lost", { email: "JEET@x.test" });
-    expect(ctx.mails).toHaveLength(1);
-    expect(adminTokenIn(ctx.mails[0])).toBe(adminToken);
-    expect(tokenIn(ctx.mails[0])).toBeTruthy();
-    await ctx.api.handle("lost", { email: "jeet@x.test" }); // throttled
-    expect(ctx.mails).toHaveLength(1);
+    const ev = await createEvent(ctx);
+    expect(await ctx.call("admin.draw", { adminToken: ev.adminToken })).toEqual({ drawn: 5, notJoined: 4 });
+    const { sessions } = await joinAll(ctx, ev.joinCode);
+    const r = await ctx.call("me", { session: sessions.get("Abiram")! });
+    expect(r.giftee.name).toBeTruthy();
+    expect(r.inbox.find((m: any) => m.kind === "assignment").body).toContain(r.giftee.name);
   });
 });

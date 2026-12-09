@@ -506,3 +506,35 @@ dialog::backdrop { background: rgba(6, 22, 17, 0.7); }
   .wish { grid-template-columns: 44px 1fr; }
   .wish-actions { grid-column: 2; margin-top: -4px; }
 }
+
+/* ---------- join: name picker ---------- */
+.names { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; margin-top: 14px; }
+.name-chip {
+  appearance: none; font: inherit; cursor: pointer; text-align: left;
+  background: #fffdf5; color: var(--ink); border: 2px solid var(--ink); border-radius: var(--r-paper);
+  padding: 10px 12px; box-shadow: 2px 2px 0 var(--ink); font-weight: 800; font-size: 1.05rem;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.name-chip small { font-weight: 500; font-size: 0.78rem; color: var(--red-deep); }
+.name-chip.joined { background: var(--paper-2); }
+.name-chip.joined small { color: var(--ok); }
+.name-chip:hover { transform: translate(-1px, -1px); box-shadow: 3px 3px 0 var(--ink); }
+input.pin { font-size: 1.5rem; letter-spacing: 0.4em; text-align: center; font-weight: 800; }
+
+/* ---------- inbox ---------- */
+.inbox { list-style: none; margin: 0; padding: 0; }
+.inbox li { border-bottom: 1px dashed #d8cfb2; }
+.inbox li:last-child { border-bottom: 0; }
+.inbox summary { cursor: pointer; padding: 12px 0; display: flex; gap: 10px; align-items: baseline; list-style: none; }
+.inbox summary::-webkit-details-marker { display: none; }
+.inbox-title { flex: 1; }
+.inbox li.unread .inbox-title { font-weight: 800; }
+.inbox li.unread .inbox-title::before { content: ''; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--red); margin-right: 8px; vertical-align: middle; }
+.inbox li.read .inbox-title { color: var(--muted); }
+.inbox time { font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
+.inbox-body { white-space: pre-wrap; word-break: break-word; padding: 0 0 12px; }
+.inbox details .btn { margin-bottom: 14px; }
+@media (max-width: 520px) {
+  .tabs.five { grid-template-columns: repeat(3, 1fr); }
+  .tabs.five button { padding: 9px 6px; font-size: 0.88rem; white-space: normal; }
+}

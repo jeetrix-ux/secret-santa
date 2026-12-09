@@ -465,11 +465,9 @@
     // },
   },
 
-  // The browser calls these without a Supabase key; each action checks its own token.
+  // The browser calls the API without a Supabase key; each action checks its own token or PIN session.
   "functions": {
-    "api": { "verify_jwt": false },
-    "cron": { "verify_jwt": false },
-    "mailtest": { "verify_jwt": false }
+    "api": { "verify_jwt": false }
   },
 
   "analytics": {

@@ -1,32 +1,14 @@
 // Local mode: the real API handler running in the browser against PGlite
-// (persisted in IndexedDB). Emails land in a fake inbox at #/mailbox.
-// Only loaded when VITE_API_URL=local; never part of the deployed site's path.
+// (persisted in IndexedDB). Only loaded when VITE_API_URL=local.
+// Everything lives in this one browser, so it's for trying the site out:
+// open the join link in the same browser to "be" different people.
 
 import { PGlite } from '@electric-sql/pglite'
 import migration from '../../supabase/migrations/20261209000000_init.sql?raw'
 import { ApiError, createApi } from '../../supabase/functions/_shared/handler.ts'
 import { generateKeyB64, importKeys } from '../../supabase/functions/_shared/crypto.ts'
-import type { Db, Mail } from '../../supabase/functions/_shared/db.ts'
+import type { Db } from '../../supabase/functions/_shared/db.ts'
 import { ApiErr } from './api'
-
-export const LOCAL_PASSCODE = 'hohoho'
-const MAIL_KEY = 'santa-dev-mailbox'
-
-export interface StoredMail extends Mail {
-  at: string
-}
-
-export function readMailbox(): StoredMail[] {
-  try {
-    return JSON.parse(localStorage.getItem(MAIL_KEY) ?? '[]')
-  } catch {
-    return []
-  }
-}
-
-export function clearMailbox() {
-  localStorage.removeItem(MAIL_KEY)
-}
 
 type Q = { query: (t: string, p?: unknown[]) => Promise<{ rows: unknown[] }> }
 const adapt = (q: Q): Db => ({
@@ -40,31 +22,16 @@ let apiPromise: Promise<ReturnType<typeof createApi>> | null = null
 
 function getLocalApi() {
   apiPromise ??= (async () => {
-    const pg = new PGlite('idb://secret-santa-dev')
-    const [{ exists }] = (
-      await pg.query<{ exists: boolean }>(`select to_regclass('public.events') is not null as exists`)
-    ).rows
+    const pg = new PGlite('idb://secret-santa-local-v2')
+    const [{ exists }] = (await pg.query<{ exists: boolean }>(`select to_regclass('public.inbox') is not null as exists`)).rows
     if (!exists) await pg.exec(migration)
-    let key = localStorage.getItem('santa-dev-key')
+    let key = localStorage.getItem('santa-local-key')
     if (!key) {
       key = generateKeyB64()
-      localStorage.setItem('santa-dev-key', key)
+      localStorage.setItem('santa-local-key', key)
     }
     const db: Db = { ...adapt(pg), tx: (fn) => pg.transaction((t) => fn(adapt(t))) }
-    return createApi({
-      db,
-      keys: await importKeys(key),
-      siteUrl: location.origin + location.pathname,
-      createPasscode: LOCAL_PASSCODE,
-      mailer: {
-        async send(m) {
-          const box = readMailbox()
-          box.unshift({ ...m, at: new Date().toISOString() })
-          localStorage.setItem(MAIL_KEY, JSON.stringify(box.slice(0, 200)))
-          window.dispatchEvent(new Event('santa-mail'))
-        },
-      },
-    })
+    return createApi({ db, keys: await importKeys(key), siteUrl: location.origin + location.pathname })
   })()
   return apiPromise
 }
@@ -72,7 +39,6 @@ function getLocalApi() {
 export async function localCall(action: string, params: Record<string, unknown>) {
   const api = await getLocalApi()
   try {
-    if (action === '__cron') return await api.cron()
     return await api.handle(action, params)
   } catch (e) {
     if (e instanceof ApiError) throw new ApiErr(e.status, e.message)

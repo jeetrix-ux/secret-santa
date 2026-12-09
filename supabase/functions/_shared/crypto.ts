@@ -83,3 +83,28 @@ export async function threadId(keys: Keys, giverId: string, gifteeId: string): P
   const sig = await crypto.subtle.sign("HMAC", keys.hmac, enc.encode(`thread:${giverId}:${gifteeId}`));
   return b64urlEncode(new Uint8Array(sig)).slice(0, 32);
 }
+
+/** Short unguessable code for the group join link. */
+export function randomCode(): string {
+  return b64urlEncode(crypto.getRandomValues(new Uint8Array(9)));
+}
+
+const PIN_ITER = 60_000;
+
+/** PBKDF2-SHA256 PIN hash, stored as "pbkdf2$iter$salt$hash". */
+export async function hashPin(pin: string, saltB64?: string, iter = PIN_ITER): Promise<string> {
+  const salt = saltB64 ? b64urlDecode(saltB64) : crypto.getRandomValues(new Uint8Array(new ArrayBuffer(16)));
+  const base = await crypto.subtle.importKey("raw", enc.encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: iter }, base, 256);
+  return `pbkdf2$${iter}$${b64urlEncode(salt)}$${b64urlEncode(new Uint8Array(bits))}`;
+}
+
+export async function verifyPin(pin: string, stored: string): Promise<boolean> {
+  const [scheme, iter, salt, want] = stored.split("$");
+  if (scheme !== "pbkdf2" || !iter || !salt || !want) return false;
+  const got = (await hashPin(pin, salt, Number(iter))).split("$")[3];
+  if (got.length !== want.length) return false;
+  let diff = 0;
+  for (let i = 0; i < got.length; i++) diff |= got.charCodeAt(i) ^ want.charCodeAt(i);
+  return diff === 0;
+}

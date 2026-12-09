@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.local
+*.local.sql
+.env
+.env.*
+supabase/.temp/
+supabase/.branches/
+.DS_Store

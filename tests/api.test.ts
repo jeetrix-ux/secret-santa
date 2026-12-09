@@ -1,11 +1,12 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { createApi } from "../supabase/functions/_shared/handler.ts";
 import type { Db } from "../supabase/functions/_shared/db.ts";
 import { generateKeyB64, hashPin, importKeys, verifyPin } from "../supabase/functions/_shared/crypto.ts";
 
-const MIGRATION = readFileSync(new URL("../supabase/migrations/20261209000000_init.sql", import.meta.url), "utf8");
+const MIG_DIR = new URL("../supabase/migrations/", import.meta.url);
+const MIGRATION = readdirSync(MIG_DIR).sort().map((f) => readFileSync(new URL(f, MIG_DIR), "utf8")).join("\n");
 
 type Q = { query: (t: string, p?: unknown[]) => Promise<{ rows: unknown[] }> };
 const adapt = (q: Q): Db => ({
@@ -30,7 +31,7 @@ const NAMES = ["Abiram", "Steve", "Pranav", "Noel"];
 
 async function createEvent(ctx: Ctx) {
   return await ctx.call<{ eventId: string; adminToken: string; joinCode: string; session: string }>("create", {
-    event: { name: "54 Bikinis Xmas", exchangeDate: "2026-12-24", budget: "₹500", location: "Room 3131", message: "No socks." },
+    event: { name: "Xmas Swap", exchangeDate: "2026-12-24", budget: "₹500", location: "Room 3131", message: "No socks." },
     organizer: { name: "Jeet", pin: "1234" },
     participants: [...NAMES, "", "  "],
   });
@@ -113,7 +114,7 @@ describe("create + join", () => {
 });
 
 describe("full flow", () => {
-  it("draw, inbox, wishlist, chat, reminders, add/remove, PIN reset, reveal", async () => {
+  it("draw, inbox, wishlist, reminders, add/remove, PIN reset, reveal", async () => {
     const ctx = await setup();
     const ev = await createEvent(ctx);
     const { sessions } = await joinAll(ctx, ev.joinCode);
@@ -178,17 +179,9 @@ describe("full flow", () => {
     expect(santaInbox.filter((m: any) => m.kind === "wishlist")).toHaveLength(2);
     expect(santaInbox.filter((m: any) => !m.read)).toHaveLength(1);
 
-    // Anonymous chat.
-    const sent = await ctx.call("chat.send", { session: santa, to: "giftee", body: "What size hoodie?" });
-    expect(sent.thread).toEqual([{ mine: true, body: "What size hoodie?", at: expect.any(String) }]);
-    const steveView = await ctx.call("me", { session: steve });
-    expect(steveView.fromSanta.map((x: any) => [x.mine, x.body])).toEqual([[false, "What size hoodie?"]]);
-    expect(steveView.inbox[0].kind).toBe("chat-santa");
-    expect(JSON.stringify(steveView)).not.toContain(`"${steveSanta}"`);
-    await ctx.call("chat.send", { session: steve, to: "santa", body: "L, black" });
-    const santaView = await ctx.call("me", { session: santa });
-    expect(santaView.toGiftee.map((x: any) => x.mine)).toEqual([true, false]);
-    expect(santaView.inbox[0].title).toContain("Steve replied");
+    // No chat any more.
+    await rejects(ctx.call("chat.send", { session: santa, to: "giftee", body: "What size?" }), 404);
+    expect(JSON.stringify(await ctx.call("me", { session: steve }))).not.toContain(`"${steveSanta}"`);
 
     // Reminder appears lazily inside the window, once, and not for buyers.
     await ctx.call("bought", { session: steve, value: true });
@@ -229,26 +222,28 @@ describe("full flow", () => {
     sessions.set("Pranav", ps);
     expect((await ctx.call("me", { session: ps })).inbox.some((m: any) => m.kind === "pin-reset")).toBe(true);
 
-    // Reveal.
-    expect((await ctx.call("reveal", { eventId: ev.eventId })).locked).toBe(true);
+    // Reveal: only the organiser triggers it, and only the organiser page shows the chain.
+    expect((await ctx.call("admin.get", { adminToken: ev.adminToken })).reveal).toBeUndefined();
     const final = await mapping();
     await ctx.call("admin.reveal", { adminToken: ev.adminToken });
-    const rev = await ctx.call("reveal", { eventId: ev.eventId });
-    expect(rev.chain).toHaveLength(5);
-    for (const { santa: s, giftee } of rev.chain) expect(final.get(s)).toBe(giftee);
+    const rev = (await ctx.call("admin.get", { adminToken: ev.adminToken })).reveal;
+    expect(rev).toHaveLength(5);
+    for (const { santa: s, giftee } of rev) expect(final.get(s)).toBe(giftee);
+    await rejects(ctx.call("reveal", { eventId: ev.eventId }), 404);
     const steveRev = await ctx.call("me", { session: steve });
-    expect(final.get(steveRev.reveal.mySanta)).toBe("Steve");
-    expect(steveRev.inbox[0].kind).toBe("reveal");
+    expect(steveRev.reveal).toBeUndefined();
+    expect(JSON.stringify(steveRev)).not.toContain(`"${steveSanta}"`);
     await rejects(ctx.call("admin.add", { adminToken: ev.adminToken, name: "Late" }), 409);
   });
 
-  it("auto-reveals at the reveal time without any job", async () => {
+  it("never reveals on its own, even long after the exchange", async () => {
     const ctx = await setup();
     const ev = await createEvent(ctx);
     await ctx.call("admin.draw", { adminToken: ev.adminToken });
-    expect((await ctx.call("reveal", { eventId: ev.eventId })).locked).toBe(true);
-    ctx.clock.ms = Date.parse("2026-12-24T14:31:00Z"); // 20:01 IST
-    expect((await ctx.call("reveal", { eventId: ev.eventId })).locked).toBe(false);
+    ctx.clock.ms = Date.parse("2027-01-10T12:00:00Z");
+    const a = await ctx.call("admin.get", { adminToken: ev.adminToken });
+    expect(a.event.revealed).toBe(false);
+    expect(a.reveal).toBeUndefined();
   });
 
   it("people who join after the draw find their match waiting", async () => {

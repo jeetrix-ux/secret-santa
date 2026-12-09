@@ -36,7 +36,6 @@ export interface EventPublic {
   id: string
   name: string
   exchangeDate: string
-  revealAt: string
   budget: string | null
   location: string | null
   message: string | null
@@ -54,18 +53,12 @@ export interface WishItem {
   priority: number
 }
 
-export interface ChatMsg {
-  mine: boolean
-  body: string
-  at: string
-}
-
 export interface InboxItem {
   id: string
   kind: string
   title: string
   body: string
-  tab: 'inbox' | 'theirs' | 'ask' | 'mine' | 'santa' | 'reveal' | null
+  tab: 'inbox' | 'theirs' | 'mine' | null
   read: boolean
   at: string
 }
@@ -79,9 +72,6 @@ export interface MeResponse {
   joinedCount: number
   boughtCount: number
   giftee?: { name: string; wishlist: WishItem[] }
-  toGiftee?: ChatMsg[]
-  fromSanta?: ChatMsg[]
-  reveal?: { mySanta: string | null; chain: { santa: string; giftee: string }[] }
   inbox: InboxItem[]
 }
 
@@ -114,22 +104,13 @@ export interface AdminResponse {
   participants: AdminParticipant[]
   joinedCount: number
   boughtCount: number
-}
-
-export interface RevealResponse {
-  name: string
-  locked: boolean
-  revealAt?: string
-  status?: string
-  chain?: { santa: string; giftee: string }[]
-  boughtCount?: number
-  groupSize?: number
+  /** Only after the organiser presses Reveal. */
+  reveal?: { santa: string; giftee: string }[]
 }
 
 export interface EventInput {
   name: string
   exchangeDate: string
-  revealAt?: string
   budget?: string
   location?: string
   message?: string

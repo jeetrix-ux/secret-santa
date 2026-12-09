@@ -29,11 +29,10 @@ export default function Home() {
   return (
     <Shell>
       <section className="hero">
-        <h1>Secret Santa for the 54 Bikinis</h1>
+        <h1>Secret Santa</h1>
         <p className="lede">
-          Two group chats, one gift exchange. List everyone, post one link in the chat, and each person taps their name
-          and sets a PIN. The site draws the names and puts each match in that person's own inbox. Nobody sees the full
-          list, not even whoever set it up.
+          List everyone, share one link, and each person taps their name and sets a PIN. The site draws the names and
+          puts each match in that person's own inbox. Nobody sees who got whom, not even whoever set it up.
         </p>
         <div className="row">
           <Link className="btn" to="/new">Start a Secret Santa</Link>
@@ -83,12 +82,12 @@ export default function Home() {
         <ol className="how">
           <li>
             <div>
-              <b>List the group.</b> Names, plus the date, budget and place. The 54 Bikinis roster is already filled in.
+              <b>List the group.</b> Names, plus the date, budget and place.
             </div>
           </li>
           <li>
             <div>
-              <b>Everyone joins.</b> Post the group link. Each person taps their own name and picks a PIN, so nobody else can
+              <b>Everyone joins.</b> Share the link. Each person taps their own name and picks a PIN, so nobody else can
               open their page.
             </div>
           </li>
@@ -100,14 +99,13 @@ export default function Home() {
           </li>
           <li>
             <div>
-              <b>Wishlists and questions.</b> Add things you'd like. Your Santa sees them and can ask you questions
-              anonymously ("what size?"), and you can answer without knowing who's asking.
+              <b>Wishlists.</b> Add things you'd like. Your Santa sees your list; you never find out who they are.
             </div>
           </li>
           <li>
             <div>
-              <b>Reveal.</b> Anyone who hasn't bought yet gets an inbox reminder a few days before. On the night, the reveal page shows the whole chain of
-              who got whom.
+              <b>Reveal.</b> Anyone who hasn't bought yet gets an inbox reminder a few days before. On the day, the organiser
+              reveals the whole chain from their page, one Santa at a time.
             </div>
           </li>
         </ol>

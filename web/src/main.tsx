@@ -6,7 +6,6 @@ import Home from './routes/Home'
 import NewEvent from './routes/NewEvent'
 import Admin from './routes/Admin'
 import Join from './routes/Join'
-import Reveal from './routes/Reveal'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -16,7 +15,6 @@ createRoot(document.getElementById('root')!).render(
         <Route path="/new" element={<NewEvent />} />
         <Route path="/admin/:token" element={<Admin />} />
         <Route path="/join/:code" element={<Join />} />
-        <Route path="/reveal/:eventId" element={<Reveal />} />
         <Route path="*" element={<Home />} />
       </Routes>
     </HashRouter>

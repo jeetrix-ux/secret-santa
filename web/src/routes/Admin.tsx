@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, useLocation, useParams } from 'react-router-dom'
 import { call, type AdminParticipant, type AdminResponse } from '../api'
-import { CopyField, ErrorNote, isNotFound, Loading, prettyDate, prettyDateTime, Shell, useAction, useLoad, useToast } from '../ui'
+import { CopyField, ErrorNote, isNotFound, Loading, prettyDate, Shell, useAction, useLoad, useToast } from '../ui'
 import { saveEvent } from './Home'
 
 function Modal({ open, onClose, children }: { open: boolean; onClose: () => void; children: ReactNode }) {
@@ -100,7 +100,7 @@ export default function Admin() {
       <div className="stack">
         <section className="sheet">
           <h2>Group link</h2>
-          <p>Post this in the group chat. Each person taps their own name and sets a PIN. Nobody can open someone else's page without their PIN.</p>
+          <p>Share this with everyone. Each person taps their own name and sets a PIN. Nobody can open someone else's page without their PIN.</p>
           <CopyField value={data.joinUrl} label="Group link" />
           <div className="row" style={{ marginTop: 12 }}>
             <a className="btn blue small" href={`https://wa.me/?text=${encodeURIComponent(shareText)}`} target="_blank" rel="noopener noreferrer">
@@ -114,7 +114,7 @@ export default function Admin() {
           <section className="sheet">
             <h2>Draw the names</h2>
             <p>
-              Everyone gets their match in their inbox on the site. Nobody, including you, sees the full list until the reveal.
+              Everyone gets their match in their inbox on the site. Nobody, including you, sees the full list until you press Reveal.
               {notJoined.length > 0 && ` ${notJoined.length} haven't joined yet; you can still draw, and they'll find their match waiting when they join.`}
             </p>
             <button className="btn" onClick={() => setConfirm('draw')} disabled={act.busy || ps.length < 3}>Draw names</button>
@@ -130,19 +130,26 @@ export default function Admin() {
             <div className="meter" role="progressbar" aria-valuemin={0} aria-valuemax={ps.length} aria-valuenow={data.boughtCount}>
               <i style={{ width: `${(100 * data.boughtCount) / ps.length}%` }} />
             </div>
-            {ev.revealed ? (
-              <p style={{ marginTop: 14 }}>The reveal is live. <Link to={`/reveal/${ev.id}`}>Open the reveal page</Link></p>
-            ) : (
-              <>
-                <p style={{ marginTop: 14 }}>
-                  The reveal opens automatically at <b>{prettyDateTime(ev.revealAt)}</b>
-                  {ev.reminderDays > 0 && <>, and anyone who hasn't ticked "bought" gets an inbox reminder {ev.reminderDays} day{ev.reminderDays > 1 ? 's' : ''} before</>}.
-                </p>
-                <button className="btn blue" onClick={() => setConfirm('reveal')} disabled={act.busy}>Reveal now</button>
-              </>
+            {!ev.revealed && ev.reminderDays > 0 && (
+              <p style={{ marginTop: 14 }}>
+                Anyone who hasn't ticked "bought" gets an inbox reminder {ev.reminderDays} day{ev.reminderDays > 1 ? 's' : ''} before the exchange.
+              </p>
             )}
           </section>
         )}
+
+        {drawn && !ev.revealed && (
+          <section className="sheet">
+            <h2>Reveal</h2>
+            <p>
+              Nothing is revealed until you press this, and the chain only ever shows here on your organiser page. Do it when
+              everyone's together and put your screen up, one Santa at a time.
+            </p>
+            <button className="btn blue" onClick={() => setConfirm('reveal')} disabled={act.busy}>Reveal who had whom</button>
+          </section>
+        )}
+
+        {ev.revealed && data.reveal && <RevealChain chain={data.reveal} bought={data.boughtCount} total={ps.length} />}
 
         <section className="sheet">
           <h2 style={{ marginBottom: 12 }}>People</h2>
@@ -209,8 +216,8 @@ export default function Admin() {
       </Modal>
 
       <Modal open={confirm === 'reveal'} onClose={() => setConfirm(null)}>
-        <h2>Reveal everything now?</h2>
-        <p>Everyone can see the whole Santa chain, including who had them. There's no undo.</p>
+        <h2>Reveal who had whom?</h2>
+        <p>The whole Santa chain appears on this page, including who had you. Nobody else sees it on their own page. There's no undo.</p>
         <div className="row end">
           <button className="btn paper" onClick={() => setConfirm(null)}>Wait</button>
           <button
@@ -221,7 +228,7 @@ export default function Admin() {
               setConfirm(null)
             }}
           >
-            Reveal now
+            Reveal
           </button>
         </div>
       </Modal>
@@ -271,7 +278,7 @@ export default function Admin() {
             <h2>Remove {removing.name}?</h2>
             <p>
               {drawn
-                ? `Whoever was buying for ${removing.name} gets ${removing.name}'s person instead, with a note in their inbox. ${removing.name}'s wishlist and chats are deleted.`
+                ? `Whoever was buying for ${removing.name} gets ${removing.name}'s person instead, with a note in their inbox. ${removing.name}'s wishlist is deleted.`
                 : `${removing.name} won't be in the draw.`}
             </p>
             <div className="row end">
@@ -349,11 +356,9 @@ function AddPerson({ token, drawn, onDone }: { token: string; drawn: boolean; on
 
 function EventSettings({ token, data, onSaved }: { token: string; data: AdminResponse; onSaved: () => void }) {
   const ev = data.event
-  const reveal = new Date(ev.revealAt)
   const [form, setForm] = useState({
     name: ev.name,
     exchangeDate: ev.exchangeDate,
-    revealTime: `${String(reveal.getHours()).padStart(2, '0')}:${String(reveal.getMinutes()).padStart(2, '0')}`,
     budget: ev.budget ?? '',
     location: ev.location ?? '',
     message: ev.message ?? '',
@@ -373,11 +378,7 @@ function EventSettings({ token, data, onSaved }: { token: string; data: AdminRes
           style={{ marginTop: 16 }}
           onSubmit={async (e) => {
             e.preventDefault()
-            const [y, m, d] = form.exchangeDate.split('-').map(Number)
-            const [hh, mm] = form.revealTime.split(':').map(Number)
-            const r = await save.run(() =>
-              call('admin.update', { adminToken: token, event: { ...form, revealAt: new Date(y, m - 1, d, hh, mm).toISOString() } }),
-            )
+            const r = await save.run(() => call('admin.update', { adminToken: token, event: form }))
             if (r) onSaved()
           }}
         >
@@ -385,7 +386,6 @@ function EventSettings({ token, data, onSaved }: { token: string; data: AdminRes
           <label className="field"><span>Name</span><input value={form.name} onChange={set('name')} required maxLength={80} /></label>
           <div className="grid2">
             <label className="field"><span>Gift exchange date</span><input type="date" value={form.exchangeDate} onChange={set('exchangeDate')} required /></label>
-            <label className="field"><span>Reveal time on that date</span><input type="time" value={form.revealTime} onChange={set('revealTime')} required /></label>
             <label className="field"><span>Budget</span><input value={form.budget} onChange={set('budget')} maxLength={40} /></label>
             <label className="field">
               <span>Reminder</span>
@@ -402,7 +402,7 @@ function EventSettings({ token, data, onSaved }: { token: string; data: AdminRes
 
         <div style={{ marginTop: 26, paddingTop: 16, borderTop: '2px dashed var(--red-deep)' }}>
           <h3>Delete this event</h3>
-          <p className="muted small">Deletes everyone's wishlists, chats and matches for good. Type the event name to confirm.</p>
+          <p className="muted small">Deletes everyone's wishlists and matches for good. Type the event name to confirm.</p>
           <ErrorNote error={del.error} />
           <div className="copy">
             <input aria-label="Event name to confirm delete" value={confirmName} onChange={(e) => setConfirmName(e.target.value)} placeholder={ev.name} />
@@ -425,6 +425,35 @@ function EventSettings({ token, data, onSaved }: { token: string; data: AdminRes
           </div>
         </div>
       </details>
+    </section>
+  )
+}
+
+function RevealChain({ chain, bought, total }: { chain: { santa: string; giftee: string }[]; bought: number; total: number }) {
+  const [shown, setShown] = useState(0)
+  const all = shown >= chain.length
+  return (
+    <section className="sheet">
+      <h2>The reveal</h2>
+      <p>{bought} of {total} Santas came through. Read it out one at a time, or show the lot.</p>
+      <div className="row" style={{ margin: '14px 0 18px' }}>
+        <button className="btn" onClick={() => setShown((s) => s + 1)} disabled={all}>
+          {shown === 0 ? 'Reveal the first Santa' : all ? 'Everyone is revealed' : 'Reveal the next Santa'}
+        </button>
+        {!all && <button className="btn paper" onClick={() => setShown(chain.length)}>Show everyone</button>}
+      </div>
+      <ol className="chain">
+        {chain.map((c, i) => {
+          const visible = i < shown
+          return (
+            <li key={i} className={`chain-card ${visible ? (i === shown - 1 ? 'flip' : '') : 'hidden'}`}>
+              <span className="who santa" aria-hidden={!visible}>{visible ? c.santa : 'Santa?'}</span>
+              <span className="gives">{visible ? 'got a gift for' : 'who had'}</span>
+              <span className="who giftee">{c.giftee}</span>
+            </li>
+          )
+        })}
+      </ol>
     </section>
   )
 }

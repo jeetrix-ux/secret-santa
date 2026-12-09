@@ -1,16 +1,15 @@
-# Secret Santa · 54 Bikinis
+# Secret Santa
 
-A Secret Santa site for the 54 Bikinis group. It runs on GitHub Pages with a free Supabase database. There's no email: everything happens on the site.
+A Secret Santa site. It runs on GitHub Pages with a free Supabase database. There's no email: everything happens on the site.
 
-- **Create the event.** The organiser lists the names (the 54 Bikinis roster is prefilled) and picks their own PIN.
-- **Join.** The organiser posts one group link in the chat. Each person taps their own name and sets a 4 to 8 digit PIN. Five wrong PINs lock that name for 15 minutes, and the organiser can reset a forgotten PIN (the person is told when they come back).
+- **Create the event.** The organiser lists the names (a pasted list splits into rows) and picks their own PIN.
+- **Join.** The organiser shares one group link. Each person taps their own name and sets a 4 to 8 digit PIN. Five wrong PINs lock that name for 15 minutes, and the organiser can reset a forgotten PIN (the person is told when they come back).
 - **Draw.** The draw is one random loop, so nobody draws themselves and no two people simply swap. Each match lands in that person's **inbox on the site**.
-- **Secrecy.** Nobody, including the organiser, can see who got whom until the reveal. Pairings and inbox text are AES-GCM-encrypted at rest, and no API response contains them.
+- **Secrecy.** Nobody, including the organiser, can see who got whom until the organiser presses Reveal. Pairings and inbox text are AES-GCM-encrypted at rest, and no API response contains them.
 - **Wishlists** take links, prices, notes and how much you want each thing. Your Santa gets an inbox nudge when you change yours.
-- **Anonymous chat** works both ways: with your giftee, and with your own Santa.
 - **Shopping progress.** Each person ticks "gift bought", and the organiser sees a progress bar.
 - **Reminders.** Anyone who hasn't bought yet gets a reminder in their inbox N days before the exchange.
-- **Reveal.** It opens at a set time, or the organiser can reveal early. It's a chain you click through one Santa at a time.
+- **Reveal.** Only the organiser can trigger it, and the chain only shows on the organiser page, one Santa at a time (for putting up on a screen). It never opens on its own, and participants' pages never show it.
 - **Organiser tools:** rename, add or remove people after the draw (only one person's match changes), reset a PIN, edit the event, delete the event.
 
 ## Layout
@@ -19,7 +18,7 @@ A Secret Santa site for the 54 Bikinis group. It runs on GitHub Pages with a fre
 | --- | --- |
 | `supabase/functions/_shared/handler.ts` | All API logic (runtime-free) |
 | `supabase/functions/_shared/draw.ts` | Draw and splice algorithms |
-| `supabase/functions/_shared/crypto.ts` | Tokens, PIN hashing (PBKDF2), AES-GCM, chat thread ids |
+| `supabase/functions/_shared/crypto.ts` | Tokens, PIN hashing (PBKDF2), AES-GCM |
 | `supabase/functions/_shared/notices.ts` | Inbox message texts |
 | `supabase/functions/api` | Deno entry point (postgres.js) |
 | `supabase/migrations/` | Schema (RLS on, no policies) |

@@ -4,7 +4,7 @@ export interface Notice {
   kind: string;
   title: string;
   body: string;
-  tab: "inbox" | "theirs" | "ask" | "mine" | "santa" | "reveal" | null;
+  tab: "inbox" | "theirs" | "mine" | null;
 }
 
 export interface EventInfo {
@@ -43,14 +43,14 @@ export const welcome = (ev: EventInfo): Notice => ({
 export const organizerLinks = (adminUrl: string, joinUrl: string): Notice => ({
   kind: "organizer",
   title: "Your organiser links",
-  body: `Organiser page (keep this to yourself):\n${adminUrl}\n\nGroup join link (post this in the group chat):\n${joinUrl}\n\nThe organiser page never shows who got whom, so you can play too.`,
+  body: `Organiser page (keep this to yourself):\n${adminUrl}\n\nGroup join link (share this with everyone):\n${joinUrl}\n\nThe organiser page doesn't show who got whom until you press Reveal, so you can play too.`,
   tab: null,
 });
 
 export const assignment = (ev: EventInfo, giftee: string): Notice => ({
   kind: "assignment",
   title: "🎅 Names are drawn",
-  body: `You are the Secret Santa for ${giftee}.\n\nShh, don't tell anyone. Check their wishlist, ask them questions anonymously, and tick "Gift bought" once it's sorted.\n\n${details(ev)}`,
+  body: `You are the Secret Santa for ${giftee}.\n\nShh, don't tell anyone. Check their wishlist, and tick "Gift bought" once it's sorted.\n\n${details(ev)}`,
   tab: "theirs",
 });
 
@@ -59,20 +59,6 @@ export const assignmentChanged = (giftee: string): Notice => ({
   title: "🎅 Your match changed",
   body: `The group changed after the draw, so you have a new person to buy for: ${giftee}.\n\nYour earlier match no longer applies.`,
   tab: "theirs",
-});
-
-export const santaWrote = (): Notice => ({
-  kind: "chat-santa",
-  title: "🤫 Your Secret Santa sent you a message",
-  body: "Open My Santa to read it and reply. They won't see your reply's sender, but they know it's you.",
-  tab: "santa",
-});
-
-export const gifteeReplied = (giftee: string): Notice => ({
-  kind: "chat-giftee",
-  title: `💬 ${giftee} replied`,
-  body: `${giftee} answered your message. Open Ask ${giftee} to read it.`,
-  tab: "ask",
 });
 
 export const wishlistUpdated = (giftee: string): Notice => ({
@@ -91,13 +77,6 @@ export const reminder = (giftee: string, daysLeft: number): Notice => {
     tab: "theirs",
   };
 };
-
-export const revealLive = (): Notice => ({
-  kind: "reveal",
-  title: "🎉 The reveal is live",
-  body: "The secret's out. See who your Santa was, and the whole chain.",
-  tab: "reveal",
-});
 
 export const pinReset = (): Notice => ({
   kind: "pin-reset",

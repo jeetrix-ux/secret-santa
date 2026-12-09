@@ -105,15 +105,6 @@ export function prettyDate(iso: string, opts: Intl.DateTimeFormatOptions = { wee
   return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-GB', { ...opts, timeZone: 'UTC' })
 }
 
-export function prettyDateTime(iso: string) {
-  return new Date(iso).toLocaleString('en-GB', {
-    weekday: 'short',
-    day: 'numeric',
-    month: 'short',
-    hour: 'numeric',
-    minute: '2-digit',
-  })
-}
 
 export function daysUntil(isoDate: string): number {
   const [y, m, d] = isoDate.split('-').map(Number)

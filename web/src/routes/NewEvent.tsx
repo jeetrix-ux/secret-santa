@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { call } from '../api'
-import { ORGANIZER_NAME, ROSTER } from '../roster'
 import { ErrorNote, Shell, useAction } from '../ui'
 import { saveEvent } from './Home'
 import { setSession } from '../session'
@@ -20,25 +19,22 @@ function defaultDate() {
   return `${year}-12-24`
 }
 
-/** "2026-12-24" + "20:00" in the viewer's zone -> ISO string. */
-function toIso(date: string, time: string) {
-  const [y, m, d] = date.split('-').map(Number)
-  const [hh, mm] = (time || '20:00').split(':').map(Number)
-  return new Date(y, m - 1, d, hh, mm).toISOString()
+/** A pasted list ("A, B" or one per line) -> names. */
+function splitNames(text: string) {
+  return text.split(/[\n,;\t]+/).map((n) => n.trim()).filter(Boolean)
 }
 
 export default function NewEvent() {
   const nav = useNavigate()
   const { busy, error, setError, run } = useAction()
-  const [name, setName] = useState(`54 Bikinis Secret Santa ${defaultDate().slice(0, 4)}`)
+  const [name, setName] = useState(`Secret Santa ${defaultDate().slice(0, 4)}`)
   const [date, setDate] = useState(defaultDate())
-  const [revealTime, setRevealTime] = useState('20:00')
-  const [budget, setBudget] = useState('₹500')
+  const [budget, setBudget] = useState('')
   const [location, setLocation] = useState('')
   const [message, setMessage] = useState('')
   const [reminderDays, setReminderDays] = useState(3)
-  const [me, setMe] = useState({ name: ORGANIZER_NAME, pin: '', pin2: '' })
-  const [rows, setRows] = useState<Row[]>(() => [...ROSTER.map((n) => row(n)), row()])
+  const [me, setMe] = useState({ name: '', pin: '', pin2: '' })
+  const [rows, setRows] = useState<Row[]>(() => [row(), row(), row()])
 
   const filled = rows.filter((r) => r.name.trim())
   const total = filled.length + 1
@@ -50,6 +46,18 @@ export default function NewEvent() {
       return last.name ? [...next, row()] : next
     })
 
+  /** Pasting several names into one box fills that box and adds rows for the rest. */
+  function paste(key: number, e: React.ClipboardEvent<HTMLInputElement>) {
+    const names = splitNames(e.clipboardData.getData('text'))
+    if (names.length < 2) return
+    e.preventDefault()
+    setRows((rs) => {
+      const i = rs.findIndex((r) => r.key === key)
+      const next = [...rs.slice(0, i), ...names.map((n) => row(n)), ...rs.slice(i + 1).filter((r) => r.name.trim())]
+      return [...next, row()]
+    })
+  }
+
   async function submit(e: React.FormEvent) {
     e.preventDefault()
     if (me.pin !== me.pin2) {
@@ -58,7 +66,7 @@ export default function NewEvent() {
     }
     const res = await run(() =>
       call<{ eventId: string; adminToken: string; joinCode: string; session: string }>('create', {
-        event: { name, exchangeDate: date, revealAt: toIso(date, revealTime), budget, location, message, reminderDays },
+        event: { name, exchangeDate: date, budget, location, message, reminderDays },
         organizer: { name: me.name, pin: me.pin },
         participants: filled.map((r) => r.name),
       }),
@@ -74,7 +82,7 @@ export default function NewEvent() {
     <Shell>
       <h1 style={{ margin: '30px 0 8px' }}>New Secret Santa</h1>
       <p className="lede" style={{ marginBottom: 26 }}>
-        After this you get a group link to post in the chat. Everyone taps their name and sets a PIN, then you draw.
+        After this you get a group link to share. Everyone taps their name and sets a PIN, then you draw.
       </p>
       <form onSubmit={submit} className="stack">
         <section className="sheet">
@@ -87,11 +95,6 @@ export default function NewEvent() {
             <label className="field">
               <span>Gift exchange date</span>
               <input type="date" value={date} onChange={(e) => setDate(e.target.value)} required />
-            </label>
-            <label className="field">
-              <span>Reveal who was whose Santa at</span>
-              <input type="time" value={revealTime} onChange={(e) => setRevealTime(e.target.value)} required />
-              <small>On the exchange date. You can also reveal early from the organiser page.</small>
             </label>
             <label className="field">
               <span>Budget</span>
@@ -111,7 +114,7 @@ export default function NewEvent() {
           </div>
           <label className="field">
             <span>Where (optional)</span>
-            <input value={location} onChange={(e) => setLocation(e.target.value)} maxLength={120} placeholder="Room 3131" />
+            <input value={location} onChange={(e) => setLocation(e.target.value)} maxLength={120} placeholder="Where the gifts get swapped" />
           </label>
           <label className="field">
             <span>Note for everyone (optional)</span>
@@ -144,7 +147,7 @@ export default function NewEvent() {
             <h2>Everyone else</h2>
             <span className="muted small">{total} people including you</span>
           </div>
-          <p className="muted small">The group is filled in. Remove anyone who isn't playing and add anyone missing. Names must be different from each other.</p>
+          <p className="muted small">One name per box, and every name must be different. You can paste a whole list (one per line or comma-separated) into any box.</p>
           <ul className="people names-only">
             {rows.map((r, i) => (
               <li key={r.key}>
@@ -154,6 +157,7 @@ export default function NewEvent() {
                   value={r.name}
                   maxLength={40}
                   onChange={(e) => update(r.key, { name: e.target.value })}
+                  onPaste={(e) => paste(r.key, e)}
                 />
                 {i < rows.length - 1 ? (
                   <button type="button" className="x" aria-label={`Remove ${r.name || 'row'}`} onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}>

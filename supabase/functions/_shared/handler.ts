@@ -6,13 +6,12 @@
 //
 // Secrecy rules enforced here:
 //  * no response contains who gives to whom, except a participant's own giftee
-//    and the reveal (after the reveal time);
-//  * chat responses never contain participant ids, only "mine" / theirs;
+//    and, once the organiser presses Reveal, the chain on the organiser page;
 //  * pairings and inbox text are encrypted at rest; tokens are stored hashed.
 
 import type { Db } from "./db.ts";
 import { cycleOrder, drawCycle, type Pairs, spliceIn, spliceOut } from "./draw.ts";
-import { hashPin, type Keys, open, randomCode, randomToken, seal, sha256Hex, threadId, verifyPin } from "./crypto.ts";
+import { hashPin, type Keys, open, randomCode, randomToken, seal, sha256Hex, verifyPin } from "./crypto.ts";
 import * as N from "./notices.ts";
 
 export class ApiError extends Error {
@@ -36,7 +35,6 @@ interface EventRow {
   id: string;
   name: string;
   exchange_date: string;
-  reveal_ms: number;
   budget: string | null;
   location: string | null;
   message: string | null;
@@ -57,8 +55,7 @@ interface PRow {
   bought: boolean;
 }
 
-const EVENT_COLS = `id, name, exchange_date::text as exchange_date,
-  (extract(epoch from reveal_at) * 1000)::float8 as reveal_ms, budget, location, message,
+const EVENT_COLS = `id, name, exchange_date::text as exchange_date, budget, location, message,
   reminder_days, status, join_code`;
 const P_COLS = `id, event_id, name, is_organizer, pin_hash, failed_pins, bought,
   (extract(epoch from locked_until) * 1000)::float8 as locked_ms,
@@ -122,12 +119,6 @@ function daysBetween(fromIso: string, toIso: string): number {
   return Math.round((Date.parse(`${toIso}T00:00:00Z`) - Date.parse(`${fromIso}T00:00:00Z`)) / 86400000);
 }
 
-function parseRevealAt(v: unknown, exchangeDate: string): string {
-  if (v === undefined || v === null || v === "") return `${exchangeDate}T20:00:00+05:30`;
-  if (typeof v !== "string" || Number.isNaN(Date.parse(v))) throw new ApiError(400, "bad reveal time");
-  return new Date(v).toISOString();
-}
-
 function exchangeDate(v: unknown): string {
   const s = str(v, "exchange date", 10)!;
   if (!DATE_RE.test(s) || Number.isNaN(Date.parse(s))) throw new ApiError(400, "bad exchange date");
@@ -142,11 +133,9 @@ function reminderDays(v: unknown): number {
 }
 
 function eventFields(e: Body) {
-  const date = exchangeDate(e.exchangeDate);
   return {
     name: str(e.name, "event name", 80)!,
-    date,
-    revealAt: parseRevealAt(e.revealAt, date),
+    date: exchangeDate(e.exchangeDate),
     budget: str(e.budget, "budget", 40, false),
     location: str(e.location, "location", 120, false),
     message: str(e.message, "message", 1000, false),
@@ -171,8 +160,7 @@ export function createApi(deps: Deps) {
     location: ev.location,
     message: ev.message,
   });
-  const revealed = (ev: EventRow) =>
-    ev.status === "revealed" || (ev.status === "drawn" && now().getTime() >= ev.reveal_ms);
+  const revealed = (ev: EventRow) => ev.status === "revealed";
 
   async function loadPairs(q: Db, eventId: string): Promise<Pairs> {
     const rows = await q.query<{ giver_id: string; giftee_enc: string }>(
@@ -291,7 +279,6 @@ export function createApi(deps: Deps) {
       id: ev.id,
       name: ev.name,
       exchangeDate: ev.exchange_date,
-      revealAt: new Date(ev.reveal_ms).toISOString(),
       budget: ev.budget,
       location: ev.location,
       message: ev.message,
@@ -307,15 +294,6 @@ export function createApi(deps: Deps) {
       [participantId],
     );
     return rows.map((r) => ({ ...r, priority: Number(r.priority) }));
-  }
-
-  async function thread(giverId: string, gifteeId: string, viewer: "santa" | "giftee") {
-    const tid = await threadId(keys, giverId, gifteeId);
-    const rows = await db.query<{ from_role: string; body: string; at: number }>(
-      `select from_role, body, (extract(epoch from created_at) * 1000)::float8 as at from messages where thread_id = $1 order by created_at limit 300`,
-      [tid],
-    );
-    return rows.map((r) => ({ mine: r.from_role === viewer, body: r.body, at: new Date(r.at).toISOString() }));
   }
 
   function santaOf(pairs: Pairs, id: string): string | undefined {
@@ -364,9 +342,9 @@ export function createApi(deps: Deps) {
       const eventId = crypto.randomUUID();
       const session = await db.tx(async (t) => {
         await t.query(
-          `insert into events (id, name, exchange_date, reveal_at, budget, location, message, reminder_days, admin_token_hash, join_code)
-           values ($1, $2, $3::date, $4::timestamptz, $5, $6, $7, $8, $9, $10)`,
-          [eventId, e.name, e.date, e.revealAt, e.budget, e.location, e.message, e.remind, await sha256Hex(adminToken), joinCode],
+          `insert into events (id, name, exchange_date, budget, location, message, reminder_days, admin_token_hash, join_code)
+           values ($1, $2, $3::date, $4, $5, $6, $7, $8, $9)`,
+          [eventId, e.name, e.date, e.budget, e.location, e.message, e.remind, await sha256Hex(adminToken), joinCode],
         );
         let orgId = "";
         for (const [i, n] of names.entries()) {
@@ -458,8 +436,11 @@ export function createApi(deps: Deps) {
         [ev.id],
       );
       const wl = new Map(counts.map((c) => [c.participant_id, Number(c.n)]));
+      // The chain only exists for the organiser, and only after they press Reveal.
+      const reveal = revealed(ev) ? chain(await loadPairs(db, ev.id), new Map(ps.map((p) => [p.id, p]))) : undefined;
       return {
         event: publicEvent(ev),
+        reveal,
         joinUrl: joinUrl(ev.join_code),
         joinCode: ev.join_code,
         participants: ps.map((p) => ({
@@ -480,9 +461,9 @@ export function createApi(deps: Deps) {
       const ev = await adminEvent(b);
       const e = eventFields((b.event ?? {}) as Body);
       await db.query(
-        `update events set name = $2, exchange_date = $3::date, reveal_at = $4::timestamptz, budget = $5, location = $6,
-           message = $7, reminder_days = $8 where id = $1`,
-        [ev.id, e.name, e.date, e.revealAt, e.budget, e.location, e.message, e.remind],
+        `update events set name = $2, exchange_date = $3::date, budget = $4, location = $5,
+           message = $6, reminder_days = $7 where id = $1`,
+        [ev.id, e.name, e.date, e.budget, e.location, e.message, e.remind],
       );
       return { ok: true };
     },
@@ -567,11 +548,7 @@ export function createApi(deps: Deps) {
           return;
         }
         if (ps.length - 1 < 3) throw new ApiError(400, "you need at least 3 people");
-        const before = await loadPairs(t, ev.id);
-        const santa = santaOf(before, pid)!;
-        const doomed = [await threadId(keys, pid, before.get(pid)!), await threadId(keys, santa, pid)];
-        const { pairs, changedGiver } = spliceOut(before, pid);
-        await t.query(`delete from messages where thread_id = any($1::text[])`, [doomed]);
+        const { pairs, changedGiver } = spliceOut(await loadPairs(t, ev.id), pid);
         await t.query(`delete from participants where id = $1`, [pid]);
         await writePairs(t, ev.id, pairs);
         await notify(t, changedGiver, N.assignmentChanged(ps.find((x) => x.id === pairs.get(changedGiver))!.name));
@@ -611,17 +588,9 @@ export function createApi(deps: Deps) {
       if (ev.status !== "draft") {
         const pairs = await loadPairs(db, ev.id);
         const gifteeId = pairs.get(p.id);
-        const santaId = santaOf(pairs, p.id);
         const giftee = gifteeId ? byId.get(gifteeId) : undefined;
-        if (giftee) {
-          out.giftee = { name: giftee.name, wishlist: await wishlist(db, giftee.id) };
-          out.toGiftee = await thread(p.id, giftee.id, "santa");
-        }
-        if (santaId) out.fromSanta = await thread(santaId, p.id, "giftee");
-        if (revealed(ev)) {
-          out.reveal = { mySanta: santaId ? byId.get(santaId)?.name : null, chain: chain(pairs, byId, p.id) };
-          await notifyOnce(db, p.id, N.revealLive(), true);
-        } else if (giftee && !p.bought && ev.reminder_days > 0) {
+        if (giftee) out.giftee = { name: giftee.name, wishlist: await wishlist(db, giftee.id) };
+        if (giftee && !revealed(ev) && !p.bought && ev.reminder_days > 0) {
           // Reminders are created lazily, the first time the person opens the site in the window.
           const daysLeft = daysBetween(istDate(now().getTime()), ev.exchange_date);
           if (daysLeft >= 0 && daysLeft <= ev.reminder_days) await notifyOnce(db, p.id, N.reminder(giftee.name, daysLeft), true);
@@ -698,48 +667,6 @@ export function createApi(deps: Deps) {
       if (ev.status === "draft") throw new ApiError(409, "names haven't been drawn yet");
       await db.query(`update participants set bought = $2 where id = $1`, [p.id, b.value === true]);
       return { bought: b.value === true };
-    },
-
-    async "chat.send"(b) {
-      const { p, ev } = await me(b);
-      if (ev.status === "draft") throw new ApiError(409, "names haven't been drawn yet");
-      const body = str(b.body, "message", 1000)!;
-      const to = b.to === "santa" ? "santa" : b.to === "giftee" ? "giftee" : null;
-      if (!to) throw new ApiError(400, "bad recipient");
-      const pairs = await loadPairs(db, ev.id);
-      const otherId = to === "giftee" ? pairs.get(p.id) : santaOf(pairs, p.id);
-      if (!otherId) throw new ApiError(409, "no one to send to");
-      const [giver, giftee] = to === "giftee" ? [p.id, otherId] : [otherId, p.id];
-      const tid = await threadId(keys, giver, giftee);
-      const [{ n }] = await db.query<{ n: number }>(
-        `select count(*)::int as n from messages where thread_id = $1 and created_at > $2::timestamptz`,
-        [tid, new Date(now().getTime() - 10 * 60 * 1000).toISOString()],
-      );
-      if (Number(n) >= 30) throw new ApiError(429, "slow down, elf");
-      const fromRole = to === "giftee" ? "santa" : "giftee";
-      await db.query(`insert into messages (event_id, thread_id, from_role, body, created_at) values ($1, $2, $3, $4, $5::timestamptz)`, [
-        ev.id,
-        tid,
-        fromRole,
-        body,
-        stamp(),
-      ]);
-      await notifyOnce(db, otherId, to === "giftee" ? N.santaWrote() : N.gifteeReplied(p.name));
-      return { thread: await thread(giver, giftee, fromRole) };
-    },
-
-    async reveal(b) {
-      const ev = await getEvent(db, uuid(b.eventId, "event"));
-      if (!revealed(ev)) return { name: ev.name, locked: true, revealAt: new Date(ev.reveal_ms).toISOString(), status: ev.status };
-      const ps = await participants(db, ev.id);
-      const byId = new Map(ps.map((p) => [p.id, p]));
-      return {
-        name: ev.name,
-        locked: false,
-        chain: chain(await loadPairs(db, ev.id), byId),
-        boughtCount: ps.filter((p) => p.bought).length,
-        groupSize: ps.length,
-      };
     },
   };
 

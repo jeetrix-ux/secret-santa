@@ -1,16 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import { ApiErr, call, type ChatMsg, type InboxItem, type MeResponse, type WishItem } from '../api'
+import { ApiErr, call, type InboxItem, type MeResponse, type WishItem } from '../api'
 import { rememberEvent } from '../session'
 import { CopyField, daysUntil, ErrorNote, Loading, prettyDate, safeHref, Shell, Stars, useAction, useLoad, useToast } from '../ui'
 
-type Tab = 'inbox' | 'theirs' | 'ask' | 'mine' | 'santa'
+type Tab = 'inbox' | 'theirs' | 'mine'
 
 export function ParticipantView({ code, session, onSignedOut }: { code: string; session: string; onSignedOut: () => void }) {
   const { data, setData, error, loading, reload } = useLoad(() => call<MeResponse>('me', { session }), [session])
   const [tab, setTab] = useState<Tab | null>(null)
   const { toast, toastNode } = useToast()
-  const nav = useNavigate()
 
   useEffect(() => {
     if (error instanceof ApiErr && error.status === 401) onSignedOut()
@@ -18,7 +16,7 @@ export function ParticipantView({ code, session, onSignedOut }: { code: string; 
   useEffect(() => {
     if (data) rememberEvent({ code, eventName: data.event.name, name: data.me.name })
   }, [data, code])
-  // Quietly refresh every 20 s so new messages and inbox items show up.
+  // Quietly refresh every 20 s so new inbox items show up.
   useEffect(() => {
     const t = setInterval(() => {
       if (document.visibilityState === 'visible') reload(true)
@@ -52,9 +50,7 @@ export function ParticipantView({ code, session, onSignedOut }: { code: string; 
     ? [
         ['inbox', unread ? `Inbox (${unread})` : 'Inbox', false],
         ['theirs', `${data.giftee!.name}'s list`, unreadKind('wishlist')],
-        ['ask', `Ask ${data.giftee!.name}`, unreadKind('chat-giftee')],
         ['mine', 'My wishlist', false],
-        ['santa', 'My Santa', unreadKind('chat-santa')],
       ]
     : [
         ['inbox', unread ? `Inbox (${unread})` : 'Inbox', false],
@@ -87,8 +83,6 @@ export function ParticipantView({ code, session, onSignedOut }: { code: string; 
         {ev.message && <p className="lede" style={{ fontStyle: 'italic' }}>"{ev.message}"</p>}
       </section>
 
-      {data.reveal && <RevealBanner data={data} />}
-
       {!drawn && (
         <div className="sheet" style={{ marginTop: 22 }}>
           <h2>Names haven't been drawn yet</h2>
@@ -99,7 +93,7 @@ export function ParticipantView({ code, session, onSignedOut }: { code: string; 
         </div>
       )}
 
-      {drawn && !data.reveal && (
+      {drawn && (
         <GiftTag
           code={code}
           giftee={data.giftee!.name}
@@ -117,7 +111,7 @@ export function ParticipantView({ code, session, onSignedOut }: { code: string; 
         />
       )}
 
-      <div className={`tabs ${tabs.length > 2 ? 'five' : ''}`} role="tablist" aria-label="Sections">
+      <div className="tabs" role="tablist" aria-label="Sections">
         {tabs.map(([t, label, dot]) => (
           <button key={t} role="tab" aria-selected={current === t} onClick={() => setTab(t)}>
             {label}
@@ -142,15 +136,9 @@ export function ParticipantView({ code, session, onSignedOut }: { code: string; 
                     <time dateTime={m.at}>{new Date(m.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</time>
                   </summary>
                   <div className="inbox-body">{m.body}</div>
-                  {m.tab && m.tab !== 'inbox' && (m.tab === 'reveal' ? !!data.reveal : m.tab === 'mine' || drawn) && (
-                    <button
-                      className="btn small"
-                      onClick={() => {
-                        if (m.tab === 'reveal') nav(`/reveal/${ev.id}`)
-                        else setTab(m.tab as Tab)
-                      }}
-                    >
-                      {m.tab === 'reveal' ? 'See the reveal' : m.tab === 'mine' ? 'Write my wishlist' : m.tab === 'santa' ? 'Read it' : m.tab === 'ask' ? 'Read it' : `See ${data.giftee?.name}'s list`}
+                  {(m.tab === 'mine' || (m.tab === 'theirs' && drawn)) && (
+                    <button className="btn small" onClick={() => setTab(m.tab as Tab)}>
+                      {m.tab === 'mine' ? 'Write my wishlist' : `See ${data.giftee?.name}'s list`}
                     </button>
                   )}
                 </details>
@@ -162,33 +150,10 @@ export function ParticipantView({ code, session, onSignedOut }: { code: string; 
       {current === 'theirs' && drawn && (
         <section className="sheet">
           <h2>{data.giftee!.name}'s wishlist</h2>
-          <WishList items={data.giftee!.wishlist} empty={`${data.giftee!.name} hasn't added anything yet. Ask them something, anonymously.`} />
-          {data.giftee!.wishlist.length === 0 && <button className="btn small paper" onClick={() => setTab('ask')}>Ask {data.giftee!.name}</button>}
+          <WishList items={data.giftee!.wishlist} empty={`${data.giftee!.name} hasn't added anything yet. You'll get a note in your inbox when they do.`} />
         </section>
       )}
-      {current === 'ask' && drawn && (
-        <Chat
-          session={session}
-          to="giftee"
-          title={`Ask ${data.giftee!.name}`}
-          intro={`${data.giftee!.name} sees these as from "your Secret Santa" and can reply without knowing it's you.`}
-          messages={data.toGiftee ?? []}
-          theirLabel={data.giftee!.name}
-          onSent={(thread) => setData({ ...data, toGiftee: thread })}
-        />
-      )}
       {current === 'mine' && <MyWishlist session={session} items={data.myWishlist} drawn={drawn} onChange={(w) => setData({ ...data, myWishlist: w })} />}
-      {current === 'santa' && drawn && (
-        <Chat
-          session={session}
-          to="santa"
-          title="Messages from your Santa"
-          intro="Whoever is buying for you can ask questions here. You don't know who they are; they know it's you."
-          messages={data.fromSanta ?? []}
-          theirLabel="Your Santa"
-          onSent={(thread) => setData({ ...data, fromSanta: thread })}
-        />
-      )}
 
       <section className="sheet" style={{ marginTop: 28 }}>
         <h3 style={{ marginBottom: 8 }}>Group link</h3>
@@ -235,21 +200,6 @@ function GiftTag({ code, giftee, bought, onBought }: { code: string; giftee: str
             <span className="fold-bar">Tap to unfold your slip</span>
           </button>
         )}
-      </div>
-    </div>
-  )
-}
-
-function RevealBanner({ data }: { data: MeResponse }) {
-  return (
-    <div className="tag-wrap">
-      <div className="tag-string" aria-hidden="true" />
-      <div className="tag tag-open">
-        <p className="tag-label">Your Secret Santa was</p>
-        <div className="tag-name blue">{data.reveal!.mySanta ?? '?'}</div>
-        <p className="tag-foot">
-          And you had {data.giftee?.name}. <Link to={`/reveal/${data.event.id}`}>See the whole chain</Link>
-        </p>
       </div>
     </div>
   )
@@ -379,70 +329,6 @@ function MyWishlist({ session, items, drawn, onChange }: { session: string; item
           <button className="btn" disabled={busy}>{form.id ? 'Save wish' : 'Add to my wishlist'}</button>
           {form.id && <button type="button" className="btn paper" onClick={() => setForm(blank)}>Cancel</button>}
         </div>
-      </form>
-    </section>
-  )
-}
-
-function Chat(props: {
-  session: string
-  to: 'giftee' | 'santa'
-  title: string
-  intro: string
-  messages: ChatMsg[]
-  theirLabel: string
-  onSent: (thread: ChatMsg[]) => void
-}) {
-  const [body, setBody] = useState('')
-  const { busy, error, run } = useAction()
-  const listRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    listRef.current?.scrollTo({ top: listRef.current.scrollHeight })
-  }, [props.messages.length])
-
-  async function send(e?: React.FormEvent) {
-    e?.preventDefault()
-    if (!body.trim()) return
-    const r = await run(() => call<{ thread: ChatMsg[] }>('chat.send', { session: props.session, to: props.to, body }))
-    if (r) {
-      props.onSent(r.thread)
-      setBody('')
-    }
-  }
-
-  return (
-    <section className="sheet">
-      <h2>{props.title}</h2>
-      <p className="muted small">{props.intro}</p>
-      <div className="chat" ref={listRef} aria-live="polite">
-        {props.messages.length === 0 && <p className="empty">No messages yet.</p>}
-        {props.messages.map((m, i) => (
-          <div key={i} className={`bubble ${m.mine ? 'mine' : props.to === 'santa' ? 'santa' : ''}`}>
-            <span className="visually-hidden">{m.mine ? 'You' : props.theirLabel}: </span>
-            {m.body}
-            <time dateTime={m.at}>
-              {m.mine ? 'You' : props.theirLabel}, {new Date(m.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}
-            </time>
-          </div>
-        ))}
-      </div>
-      <ErrorNote error={error} />
-      <form className="chat-form" onSubmit={send}>
-        <textarea
-          aria-label="Message"
-          value={body}
-          maxLength={1000}
-          placeholder={props.to === 'giftee' ? 'What size are you?' : 'Reply to your Santa'}
-          onChange={(e) => setBody(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault()
-              send()
-            }
-          }}
-        />
-        <button className="btn" disabled={busy || !body.trim()}>Send</button>
       </form>
     </section>
   )

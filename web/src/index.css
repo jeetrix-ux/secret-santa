@@ -1,6 +1,6 @@
-/* Secret Santa · 54 Bikinis
-   Pine-green night, wrapping-paper stripes in the two group colours
-   (54 = red, Bikini = blue), paper slips for anything you read or write. */
+/* Secret Santa
+   Pine-green night, red and blue wrapping-paper stripes, paper slips for
+   anything you read or write. */
 
 :root {
   --pine: #12352b;
@@ -352,24 +352,6 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3px
 .prio label:has(input:checked) { background: var(--gold); }
 .prio label:has(input:focus-visible) { outline: 3px solid var(--blue); outline-offset: 1px; }
 
-/* ---------- chat ---------- */
-
-.chat { display: flex; flex-direction: column; gap: 8px; max-height: 340px; overflow-y: auto; padding: 4px 2px 10px; }
-.bubble {
-  max-width: 82%;
-  padding: 9px 13px;
-  border: 2px solid var(--ink);
-  border-radius: 14px 14px 14px 4px;
-  background: #fffdf5;
-  word-break: break-word;
-  white-space: pre-wrap;
-}
-.bubble.mine { align-self: flex-end; border-radius: 14px 14px 4px 14px; background: #dbe7fd; }
-.bubble.santa { background: #fde3df; }
-.bubble time { display: block; font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
-.chat-form { display: flex; gap: 8px; }
-.chat-form textarea { min-height: 46px; height: 46px; }
-
 /* ---------- tabs (participant page) ---------- */
 
 .tabs {
@@ -501,8 +483,8 @@ dialog::backdrop { background: rgba(6, 22, 17, 0.7); }
 /* ---------- narrow screens ---------- */
 .facts { align-items: baseline; }
 @media (max-width: 520px) {
-  .tabs { display: grid; grid-template-columns: 1fr 1fr; border-radius: 18px; position: static; }
-  .tabs button { border-radius: 14px; }
+  .tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-radius: 18px; position: static; }
+  .tabs button { border-radius: 14px; padding: 9px 6px; font-size: 0.88rem; white-space: normal; }
   .wish { grid-template-columns: 44px 1fr; }
   .wish-actions { grid-column: 2; margin-top: -4px; }
 }
@@ -535,6 +517,4 @@ input.pin { font-size: 1.5rem; letter-spacing: 0.4em; text-align: center; font-w
 .inbox-body { white-space: pre-wrap; word-break: break-word; padding: 0 0 12px; }
 .inbox details .btn { margin-bottom: 14px; }
 @media (max-width: 520px) {
-  .tabs.five { grid-template-columns: repeat(3, 1fr); }
-  .tabs.five button { padding: 9px 6px; font-size: 0.88rem; white-space: normal; }
 }

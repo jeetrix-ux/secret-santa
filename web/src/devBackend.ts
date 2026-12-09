@@ -4,7 +4,8 @@
 // open the join link in the same browser to "be" different people.
 
 import { PGlite } from '@electric-sql/pglite'
-import migration from '../../supabase/migrations/20261209000000_init.sql?raw'
+const migrations = import.meta.glob('../../supabase/migrations/*.sql', { query: '?raw', import: 'default', eager: true }) as Record<string, string>
+const migration = Object.keys(migrations).sort().map((k) => migrations[k]).join('\n')
 import { ApiError, createApi } from '../../supabase/functions/_shared/handler.ts'
 import { generateKeyB64, importKeys } from '../../supabase/functions/_shared/crypto.ts'
 import type { Db } from '../../supabase/functions/_shared/db.ts'
@@ -22,7 +23,7 @@ let apiPromise: Promise<ReturnType<typeof createApi>> | null = null
 
 function getLocalApi() {
   apiPromise ??= (async () => {
-    const pg = new PGlite('idb://secret-santa-local-v2')
+    const pg = new PGlite('idb://secret-santa-local-v3')
     const [{ exists }] = (await pg.query<{ exists: boolean }>(`select to_regclass('public.inbox') is not null as exists`)).rows
     if (!exists) await pg.exec(migration)
     let key = localStorage.getItem('santa-local-key')
